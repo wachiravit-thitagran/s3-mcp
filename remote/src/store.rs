@@ -38,7 +38,7 @@ fn now() -> i64 {
 
 fn random_token() -> Result<String> {
     let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)?;
+    getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("OS random generator failed: {error}"))?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -95,7 +95,7 @@ impl Store {
 
     fn encrypt(&self, plain: &str) -> Result<Vec<u8>> {
         let mut nonce = [0_u8; 24];
-        getrandom::fill(&mut nonce)?;
+        getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("OS random generator failed: {error}"))?;
         let encrypted = self.cipher.encrypt(XNonce::from_slice(&nonce), Payload {
             msg: plain.as_bytes(),
             aad: b"rustfs-mcp:s3-secret:v1",
