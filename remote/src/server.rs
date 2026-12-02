@@ -176,8 +176,7 @@ button{{margin-top:22px;padding:12px 20px;cursor:pointer}}p{{color:#555}}
 async fn authorize(State(app): State<Shared>, Query(query): Query<AuthorizeQuery>) -> Response {
     let c = &app.config;
     if query.response_type != "code"
-        || query.client_id != c.oauth.client_id
-        || !c.oauth.redirect_uris.iter().any(|uri| uri == &query.redirect_uri)
+        || !c.is_registered_redirect(&query.client_id, &query.redirect_uri)
         || query.code_challenge_method != "S256"
         || query.code_challenge.len() != 43
         || !query.code_challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -269,7 +268,7 @@ async fn login(State(app): State<Shared>, headers: HeaderMap, Form(input): Form<
 
 async fn token(State(app): State<Shared>, Form(form): Form<HashMap<String,String>>) -> Response {
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
-    if client != app.config.oauth.client_id {
+    if !app.config.is_registered_client(client) {
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let result: Result<Option<TokenPair>> = match form.get("grant_type").map(String::as_str) {
@@ -304,7 +303,7 @@ async fn token(State(app): State<Shared>, Form(form): Form<HashMap<String,String
 
 async fn revoke(State(app): State<Shared>, Form(form): Form<HashMap<String,String>>) -> Response {
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
-    if client != app.config.oauth.client_id {
+    if !app.config.is_registered_client(client) {
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let token = form.get("token").map(String::as_str).unwrap_or("");
@@ -381,7 +380,9 @@ mod tests {
             public_url:"https://mcp.example.com".into(),
             state_path:"/tmp/oauth-state.enc".into(),
             encryption_key_path:"/tmp/master.key".into(),
-            oauth:crate::config::OAuthClient {client_id:"chatgpt".into(),redirect_uris:vec!["https://chatgpt.com/cb".into()]},
+            oauth_clients:vec![
+                crate::config::OAuthClient {client_id:"e2e-client".into(),redirect_uris:vec!["https://client.example.com/cb".into()]},
+            ],
             allowed_s3_endpoints:vec![],
         };
         let response = challenge(&c);

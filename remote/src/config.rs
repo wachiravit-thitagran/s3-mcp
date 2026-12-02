@@ -10,7 +10,7 @@ pub struct Config {
     pub public_url: String,
     pub state_path: PathBuf,
     pub encryption_key_path: PathBuf,
-    pub oauth: OAuthClient,
+    pub oauth_clients: Vec<OAuthClient>,
     #[serde(default)]
     pub allowed_s3_endpoints: Vec<String>,
 }
@@ -47,12 +47,17 @@ impl Config {
             self.public_url == self.public_url.trim_end_matches('/'),
             "public_url must not end with a slash"
         );
-        ensure!(!self.oauth.client_id.trim().is_empty(), "oauth.client_id is required");
-        ensure!(!self.oauth.redirect_uris.is_empty(), "at least one OAuth redirect URI is required");
-        for uri in &self.oauth.redirect_uris {
-            let url = Url::parse(uri).context("invalid OAuth redirect URI")?;
-            ensure!(url.scheme() == "https", "OAuth redirect URI must use HTTPS");
-            ensure!(url.host_str().is_some() && url.fragment().is_none(), "invalid OAuth redirect URI");
+        ensure!(!self.oauth_clients.is_empty(), "at least one pre-registered OAuth client is required");
+        let mut ids = std::collections::HashSet::new();
+        for client in &self.oauth_clients {
+            ensure!(!client.client_id.trim().is_empty(), "OAuth client_id cannot be empty");
+            ensure!(ids.insert(client.client_id.as_str()), "duplicate OAuth client_id");
+            ensure!(!client.redirect_uris.is_empty(), "OAuth client must have at least one redirect URI");
+            for uri in &client.redirect_uris {
+                let url = Url::parse(uri).context("invalid OAuth redirect URI")?;
+                ensure!(url.scheme() == "https", "OAuth redirect URI must use HTTPS");
+                ensure!(url.host_str().is_some() && url.fragment().is_none(), "invalid OAuth redirect URI");
+            }
         }
         for endpoint in &self.allowed_s3_endpoints {
             Self::parse_s3_endpoint(endpoint)?;
@@ -62,6 +67,17 @@ impl Config {
             "state_path and encryption_key_path must be different"
         );
         Ok(())
+    }
+
+    pub fn is_registered_client(&self, client_id: &str) -> bool {
+        self.oauth_clients.iter().any(|client| client.client_id == client_id)
+    }
+
+    pub fn is_registered_redirect(&self, client_id: &str, redirect_uri: &str) -> bool {
+        self.oauth_clients.iter().any(|client| {
+            client.client_id == client_id
+                && client.redirect_uris.iter().any(|uri| uri == redirect_uri)
+        })
     }
 
     pub fn issuer(&self) -> &str {
@@ -124,10 +140,16 @@ mod tests {
             public_url: "https://s3.example.com".into(),
             state_path: "/tmp/oauth-state.enc".into(),
             encryption_key_path: "/tmp/master.key".into(),
-            oauth: OAuthClient {
-                client_id: "chatgpt".into(),
-                redirect_uris: vec!["https://chatgpt.com/connector_platform_oauth_redirect".into()],
-            },
+            oauth_clients: vec![
+                OAuthClient {
+                    client_id: "provider-a".into(),
+                    redirect_uris: vec!["https://client-a.example.com/callback".into()],
+                },
+                OAuthClient {
+                    client_id: "provider-b".into(),
+                    redirect_uris: vec!["https://client-b.example.com/callback".into()],
+                },
+            ],
             allowed_s3_endpoints: vec!["http://192.168.1.218:8333".into()],
         }
     }
@@ -144,6 +166,18 @@ mod tests {
         assert!(config.normalize_endpoint("https://127.0.0.1:8333").is_err());
         assert!(config.normalize_endpoint("http://192.168.1.218:8333/extra").is_err());
         assert!(config.normalize_endpoint("https://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn validates_multiple_clients_and_exact_redirect_binding() {
+        let config = sample();
+        assert!(config.validate().is_ok());
+        assert!(config.is_registered_redirect("provider-a","https://client-a.example.com/callback"));
+        assert!(!config.is_registered_redirect("provider-b","https://client-a.example.com/callback"));
+        assert!(!config.is_registered_client("unknown-provider"));
+        let mut duplicate = config.clone();
+        duplicate.oauth_clients[1].client_id = "provider-a".into();
+        assert!(duplicate.validate().is_err());
     }
 
     #[test]

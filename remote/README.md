@@ -8,7 +8,7 @@ This optional OAuth + Streamable HTTP executable wraps the **unchanged** [rustfs
 - **Stateful across restarts.** S3 credentials and active OAuth access/refresh token state are stored together in **one encrypted state file**. The encryption key is a separate 32-byte file. No database server, SQL tables, new environment variables or background worker.
 - OAuth login tickets and authorization codes are intentionally short-lived and **only in memory**. A restart during an unfinished login requires repeating that login; already connected accounts stay connected.
 - OAuth access/refresh tokens are random opaque values, with hashes kept server-side. Refresh tokens rotate on use. Both token validation and token revocation persist across restarts.
-- A pre-registered public OAuth client (client ID + exact redirect URI) uses Authorization Code with PKCE S256. No CIMD or dynamic registration.
+- Any OAuth-capable MCP client can connect **if pre-registered** with its client ID and exact redirect URI. Multiple clients may be configured simultaneously. The server uses Authorization Code + PKCE S256, without CIMD or dynamic client registration.
 
 ## Configuration
 
@@ -25,9 +25,13 @@ encryption_key_path = "/etc/s3-mcp/state.key"
 # Blank endpoint in the login form uses the AWS S3 SDK's native resolver.
 allowed_s3_endpoints = ["https://s3.example.com"]
 
-[oauth]
-client_id = "your-pre-registered-public-client-id"
-redirect_uris = ["https://your-client.example.com/oauth/callback"]
+[[oauth_clients]]
+client_id = "desktop-client"
+redirect_uris = ["https://desktop.example.com/oauth/callback"]
+
+[[oauth_clients]]
+client_id = "hosted-agent-client"
+redirect_uris = ["https://hosted.example.com/oauth/callback"]
 \`\`\`
 
 Create the state directory and the **one-time encryption key** before starting (on Linux):
@@ -61,7 +65,7 @@ Successful login, code exchange, refresh and revoke operations update the state 
 
 ## Connecting a new S3 account
 
-1. Configure the MCP client with the server URL \`https://s3-mcp.example.com/mcp\` and the pre-registered OAuth public client.
+1. Configure any compatible MCP client (desktop, IDE, or hosted agent) with the server URL \`https://s3-mcp.example.com/mcp\` and the pre-registered OAuth public client.
 2. Enter S3 endpoint (or leave blank for AWS S3), region, access key ID and secret key on the OAuth login page.
 3. Custom endpoints must be in \`allowed_s3_endpoints\`. This prevents requests to arbitrary hostnames from a credential form.
 4. The server checks \`ListBuckets\` or, if provided, a specific test bucket using \`HeadBucket\`.
@@ -102,3 +106,20 @@ cargo clippy --manifest-path remote/Cargo.toml --all-targets -- -D warnings
 \`\`\`
 
 Tests include restart recovery, two-account isolation, refresh-token rotation and replay, revocation across restart, corruption/wrong-key rejection and persistence write failures.
+
+## GitHub Actions E2E
+
+The workflow `.github/workflows/remote-oauth.yml` contains a two-backend E2E matrix: **MinIO** and **SeaweedFS**, each with two isolated disposable S3 endpoints and two independent pre-registered OAuth clients. No production secrets, paid provider credentials, or ChatGPT-specific APIs are required.
+
+The generic MCP test client uses OAuth discovery, PKCE S256, redirect / client binding, authenticated Streamable HTTP JSON-RPC, S3 bucket / object operations, multipart uploads, presigned downloads, durable restart recovery, token refresh rotation and revocation. It also checks that all **68 upstream tool definitions** remain discoverable.
+
+```sh
+bash remote/tests/start-s3.sh minio
+cargo build --manifest-path remote/Cargo.toml
+python3 remote/tests/e2e.py --backend minio \
+  --binary remote/target/debug/rustfs-mcp-remote
+```
+
+This is **core S3 E2E coverage**, not a claim that all 68 tools are executed against every backend. Features such as replication, Object Lock, notifications and website hosting differ by provider and require separate capability-specific coverage.
+
+**Client interoperability:** pre-registration works for MCP clients that can configure a public OAuth client ID and exact callback URI. Supporting arbitrary previously unknown clients automatically would require a separate client-discovery/registration mechanism (CIMD or DCR), which is intentionally outside this small self-hosted implementation.

@@ -31,3 +31,38 @@ jobs:
           cargo check --manifest-path remote/Cargo.toml
           cargo test --manifest-path remote/Cargo.toml
           cargo clippy --manifest-path remote/Cargo.toml --all-targets -- -D warnings
+
+
+  e2e:
+    name: E2E (OAuth + MCP + ${{ matrix.backend }} S3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [minio, seaweedfs]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: remote
+      - name: Start independent disposable S3 servers
+        run: bash remote/tests/start-s3.sh "${{ matrix.backend }}"
+      - name: Compile the actual remote MCP executable
+        run: cargo build --manifest-path remote/Cargo.toml
+      - name: Execute real HTTP OAuth, MCP and S3 operations
+        run: |
+          python3 -m py_compile remote/tests/e2e.py
+          python3 remote/tests/e2e.py \
+            --binary remote/target/debug/rustfs-mcp-remote \
+            --backend "${{ matrix.backend }}"
+      - name: Show S3 backend logs on failure
+        if: failure()
+        run: |
+          docker logs "mcp-e2e-${{ matrix.backend }}-a" --tail 150 || true
+          docker logs "mcp-e2e-${{ matrix.backend }}-b" --tail 150 || true
+      - name: Stop disposable S3 servers
+        if: always()
+        run: |
+          docker rm -f "mcp-e2e-${{ matrix.backend }}-a" "mcp-e2e-${{ matrix.backend }}-b" || true
