@@ -41,6 +41,7 @@ ACCOUNTS = (
 
 PROTOCOL = "2025-11-25"
 CALLED_TOOLS = set()
+CALLED_ERRORS = {}
 
 
 def assert_status(actual, expected, description):
@@ -369,7 +370,13 @@ def verify_s3_operations(a, b, work_dir):
     assert bucket_a in listing_a and bucket_b not in listing_a, listing_a
     assert bucket_b in listing_b and bucket_a not in listing_b, listing_b
     assert "Bucket found" in client_a.tool("head_bucket", {"bucket_name": bucket_a})
-    assert bucket_a in client_a.tool("get_bucket_location", {"bucket_name": bucket_a})
+    try:
+        location = client_a.tool("get_bucket_location", {"bucket_name": bucket_a})
+        assert bucket_a in location, location
+    except AssertionError as error:
+        # Continue all remaining Core calls even if a provider returns an
+        # invalid LocationConstraint XML document; record a genuine FAIL.
+        CALLED_ERRORS["get_bucket_location"] = str(error)[:400]
 
     # Even if the caller supplies the other account's bucket name, the
     # underlying S3 credentials must not allow cross-account access.
@@ -621,7 +628,7 @@ def run_e2e(binary, backend, group="core"):
             }, headers={"Authorization": "Bearer " + b["access_token"],
                         "Accept": "application/json, text/event-stream"})
             assert_status(status, 401, "revocation survived restart")
-            verify_core_coverage(CALLED_TOOLS, backend)
+            verify_core_coverage(CALLED_TOOLS, backend, CALLED_ERRORS)
             print("PASS: OAuth + MCP + two S3 stores + restart + refresh/revoke", flush=True)
         except Exception:
             log.flush()

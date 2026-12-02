@@ -304,17 +304,24 @@ def exercise(r, bucket, target, root):
         r.call("get_bucket_lock_configuration", lock_arg, **optional)
         # No default retention, so cleanup does not require bypass permissions.
         r.call("put_bucket_lock_configuration", lock_arg, **optional, precondition=True)
-        r.call("get_object_retention", locked_obj, **optional, precondition=True)
+        # Write before read: some backends return a vendor-specific error
+        # for an unset retention/legal-hold instead of the usual S3 absence code.
         r.call("put_object_retention", {
             **locked_obj, "mode": "GOVERNANCE",
             "retain_until": "2030-01-01T00:00:00Z",
             "bypass_governance_retention": False,
         }, **optional, precondition=True)
-        r.call("get_object_legal_hold", locked_obj, **optional, precondition=True)
-        # OFF avoids leaving behind objects that require manual/legal recovery.
-        r.call("put_object_legal_hold", {
-            **locked_obj, "status": "OFF",
+        r.call("get_object_retention", locked_obj, **optional, precondition=True)
+        hold_status, _ = r.call("put_object_legal_hold", {
+            **locked_obj, "status": "ON",
         }, **optional, precondition=True)
+        r.call("get_object_legal_hold", locked_obj, **optional, precondition=True)
+        # The disposable test must not leave legal holds unnecessarily.
+        if hold_status == "PASS":
+            removed = r.mcp.tool("put_object_legal_hold", {
+                **locked_obj, "status": "OFF",
+            })
+            assert "Object legal hold updated" in removed, removed
 
     elif group == "replication":
         # A functional replication PUT needs a separately configured target
@@ -334,7 +341,7 @@ def exercise(r, bucket, target, root):
                 "destination": {"bucket": f"arn:aws:s3:::{target}"},
             }],
         }, **optional, precondition=True)
-        r.call("delete_bucket_replication", bucket_arg, **optional)
+        r.call("delete_bucket_replication", bucket_arg, **optional, precondition=True)
 
     elif group == "multipart_extra":
         source = root / "source.bin"
@@ -383,16 +390,22 @@ def run_group(mcp, group, backend, root):
         runner.finish()
 
 
-def verify_core_coverage(called, backend):
+def verify_core_coverage(called, backend, errors=None):
+    errors = errors or {}
     missing = set(GROUPS["core"]) - set(called)
     report = {
         "backend": backend, "group": "core",
         "expected_tools": sorted(GROUPS["core"]),
         "invoked_tools": sorted(called),
         "missing": sorted(missing),
-        "results": {name: {"status": "PASS"} for name in GROUPS["core"] if name in called},
+        "results": {
+            name: {"status": "FAIL", "detail": errors[name]} if name in errors
+            else {"status": "PASS"}
+            for name in GROUPS["core"] if name in called
+        },
     }
     path = Path("remote/e2e-reports") / f"{backend}-core.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2))
     assert not missing, f"core tool calls missing: {sorted(missing)}"
+    assert not errors, f"Core tool failures: {errors}"
