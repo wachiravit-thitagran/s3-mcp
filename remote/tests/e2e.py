@@ -379,7 +379,7 @@ def verify_discovery_and_unauthenticated():
 
     status, _, error = open_login(redirect_uri="https://evil.example/callback")
     assert_status(status, 400, "reject unregistered OAuth redirect")
-    assert error["error"] == "invalid_request"
+    assert error["error"] == "invalid_client"
 
     status, _, error = open_login(method="plain")
     assert_status(status, 400, "reject PKCE plain")
@@ -389,11 +389,11 @@ def verify_discovery_and_unauthenticated():
         client_id=CLIENT_IDS[1], redirect_uri=CALLBACKS[0]
     )
     assert_status(status, 400, "reject redirect URI belonging to another client")
-    assert error["error"] == "invalid_request"
+    assert error["error"] == "invalid_client"
 
     status, _, error = open_login(client_id="unregistered", redirect_uri=CALLBACKS[0])
     assert_status(status, 400, "reject unregistered MCP client")
-    assert error["error"] == "invalid_request"
+    assert error["error"] == "invalid_client"
 
     ticket = begin_login()
     status, _, _ = submit_login(ticket, ACCOUNTS[0], send_cookie=False)
@@ -605,11 +605,11 @@ def run_e2e(binary, backend, group="core"):
                 return
             print("[E2E] discovery, unauthenticated requests and negative OAuth tests", flush=True)
             verify_discovery_and_unauthenticated()
-            print("[E2E] dynamic registration, S3 authorization and OAuth token exchange", flush=True)
-            dcr_id, dcr_tokens = verify_dcr_with_s3(ACCOUNTS[0])
             print("[E2E] connect two distinct S3 accounts using OAuth + PKCE", flush=True)
             a = connect_account(ACCOUNTS[0], 0)
             b = connect_account(ACCOUNTS[1], 1)
+            print("[E2E] dynamic registration, S3 authorization and OAuth token exchange", flush=True)
+            dcr_id, dcr_tokens = verify_dcr_with_s3(ACCOUNTS[0])
             print("[E2E] initialize MCP, check 68 tools and read/write S3", flush=True)
             old_a, _, bucket_a, bucket_b, payload = verify_s3_operations(a, b, root)
             verify_inventory(old_a)
