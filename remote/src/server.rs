@@ -44,6 +44,11 @@ impl App {
             || self.store.dcr_redirect_uris(id).is_some_and(|redirects| {
                 redirects.iter().all(|uri| self.config.allows_dcr_redirect(uri))
             })
+            // CIMD clients are validated at /oauth/authorize. After that point
+            // their authorization code / tokens bind the exact client_id, so
+            // token refresh and revocation must recognize the grant without
+            // requiring static registration or DCR.
+            || self.store.has_client_grant(id)
     }
 
     fn accepts_redirect(&self, id: &str, redirect: &str) -> bool {
