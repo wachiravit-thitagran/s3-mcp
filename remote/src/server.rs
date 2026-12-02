@@ -33,7 +33,7 @@ struct App {
     config: Config,
     store: Store,
     // A separate MCP session manager per S3 identity: no global SDK credentials.
-    sessions: Mutex<HashMap<i64, Router>>,
+    sessions: Mutex<HashMap<u64, Router>>,
 }
 
 type Shared = Arc<App>;
@@ -61,7 +61,7 @@ struct LoginForm {
 }
 
 pub async fn run(config: Config) -> Result<()> {
-    let store = Store::open(&config.database_path, &config.master_key_path)?;
+    let store = Store::new();
     let listen = config.listen;
     let app = Arc::new(App {
         config,
@@ -213,7 +213,7 @@ fn cookie_matches(headers: &HeaderMap, ticket: &str) -> bool {
 
 async fn login(State(app): State<Shared>, headers: HeaderMap, Form(input): Form<LoginForm>) -> Response {
     if !cookie_matches(&headers,&input.ticket)
-        || app.store.get_pending(&input.ticket).ok().flatten().is_none()
+        || app.store.get_pending(&input.ticket).is_none()
     {
         return oauth_error(StatusCode::BAD_REQUEST,"invalid_request");
     }
@@ -308,10 +308,8 @@ async fn revoke(State(app): State<Shared>, Form(form): Form<HashMap<String,Strin
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let token = form.get("token").map(String::as_str).unwrap_or("");
-    match app.store.revoke(token,client) {
-        Ok(()) => StatusCode::OK.into_response(),
-        Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR,"server_error"),
-    }
+    app.store.revoke(token, client);
+    StatusCode::OK.into_response()
 }
 
 async fn get_connection_router(app: &App, connection: &S3Connection) -> Result<Router> {
@@ -344,8 +342,8 @@ async fn mcp(State(app): State<Shared>, request: Request<Body>) -> Response {
         .and_then(|value| value.strip_prefix("Bearer "));
     let Some(token) = token else { return challenge(&app.config) };
     let connection = match app.store.lookup_access(token,&app.config.resource()) {
-        Ok(Some(connection)) => connection,
-        _ => return challenge(&app.config),
+        Some(connection) => connection,
+        None => return challenge(&app.config),
     };
     let router = match get_connection_router(&app,&connection).await {
         Ok(router) => router,
@@ -379,8 +377,6 @@ mod tests {
         let c = Config {
             listen:"127.0.0.1:8080".parse().unwrap(),
             public_url:"https://mcp.example.com".into(),
-            database_path:"/tmp/auth.db".into(),
-            master_key_path:"/tmp/key".into(),
             oauth:crate::config::OAuthClient {client_id:"chatgpt".into(),redirect_uris:vec!["https://chatgpt.com/cb".into()]},
             allowed_s3_endpoints:vec![],
         };

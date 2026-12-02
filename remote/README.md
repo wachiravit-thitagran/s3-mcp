@@ -1,95 +1,77 @@
-# Remote OAuth for S3 MCP
+# Remote S3 OAuth (self-hosted)
 
-This **optional, standalone Rust executable** adds remote Streamable HTTP and OAuth account linking to the unchanged [rustfs/mcp](https://github.com/rustfs/mcp) S3 tools. The upstream STDIO executable, command-line flags and S3 API implementations remain untouched.
+A small, optional OAuth + Streamable HTTP executable around the **unchanged** [rustfs/mcp](https://github.com/rustfs/mcp) S3 tools. The upstream STDIO server and all S3 operations are unchanged.
 
-## Account model
+## Design
 
-One OAuth connection links one S3 credential (access-key ID + secret access key). The S3 provider decides which buckets and operations that credential can access. The OAuth service does **not** implement bucket selection, permission mapping, tool restrictions, S3-specific extensions or custom S3 policies.
-
-Each OAuth connection creates its own \`RustfsMcpServer\` and S3 client, with its own Streamable HTTP session manager. Authentication is checked on **every** MCP HTTP request, not only when opening a session.
+- **One OAuth connection = one S3 credential.** The S3 provider determines which buckets and operations are accessible. No duplicate bucket-policy model, tool profiles, or provider-specific code.
+- **Memory-only authentication state.** S3 credentials, pending logins, authorization codes, access tokens, and refresh tokens remain in process memory only. **No SQL tables, database, master key, files, or credentials-at-rest.**
+- **Important tradeoff:** restarting the remote server invalidates every OAuth token and S3 connection. Users must connect their S3 accounts again. This is intentional for a minimal self-hosted deployment.
+- Access and refresh tokens are random opaque values. The server stores only their hashes, not their plaintext. A separate in-memory MCP session manager is used per connection.
+- A pre-registered public OAuth client (client ID + exact redirect URI) uses Authorization Code with PKCE S256. No CIMD or dynamic client registration.
 
 ## Configuration
 
-\`rustfs-mcp-remote\` receives **one TOML configuration file path**. No new environment variable configuration is introduced. All settings below are part of the intended long-term design.
+Pass a single TOML configuration file path to the remote executable; no new environment variables are introduced.
 
-\`\`\`toml
+```toml
 listen = "127.0.0.1:8080"
 public_url = "https://s3-mcp.example.com"
-database_path = "/var/lib/rustfs-mcp/auth.db"
-master_key_path = "/etc/rustfs-mcp/secrets/master.key"
 
-# Explicitly trusted private or custom S3 endpoints.
-# Leave this list empty for AWS S3 only.
+# Allow only explicitly trusted custom S3 endpoints.
+# An empty value in the login form uses AWS S3 SDK endpoint resolution.
 allowed_s3_endpoints = ["https://s3.example.com"]
 
 [oauth]
 client_id = "your-pre-registered-public-client-id"
 redirect_uris = ["https://your-client.example.com/oauth/callback"]
-\`\`\`
+```
 
-The OAuth client is *pre-registered* (static client ID and exact redirect URI). This intentionally does not implement CIMD, dynamic registration, confidential client secrets or OAuth scopes per S3 bucket.
+Run:
 
-Generate the credential-encryption key **once** and back it up securely:
+```sh
+cargo run --manifest-path remote/Cargo.toml --release -- /path/to/remote.toml
+```
 
-\`\`\`sh
-install -d -m 0700 /etc/rustfs-mcp/secrets /var/lib/rustfs-mcp
-umask 077
-head -c 32 /dev/urandom > /etc/rustfs-mcp/secrets/master.key
-chmod 0600 /etc/rustfs-mcp/secrets/master.key
-\`\`\`
+Put an HTTPS reverse proxy in front of the private listener. Never expose the plain HTTP listener directly to the public internet. The configured `public_url` must match the public HTTPS origin without a trailing slash.
 
-Never rotate or delete the key without re-encrypting stored connections. Do not store it in the database, Git or an environment variable. Use filesystem permissions to restrict both key and database access.
+## Connect an S3 account
 
-## Run
+1. In your MCP client, use the server URL `https://s3-mcp.example.com/mcp` and the pre-registered OAuth client.
+2. The OAuth authorization page asks for S3 endpoint, region, access key ID, and secret access key.
+3. Leave endpoint blank for AWS S3. For compatible storage, the administrator must explicitly list the endpoint in `allowed_s3_endpoints`.
+4. The server checks credentials with `ListBuckets`, or with `HeadBucket` for an optional named bucket if the account has no `ListBuckets` permission.
+5. The browser returns a one-time authorization code. The client exchanges it with PKCE; subsequent requests use the matching in-memory S3 connection.
 
-\`\`\`sh
-cargo run --manifest-path remote/Cargo.toml --release -- /etc/rustfs-mcp/remote.toml
-\`\`\`
+You can connect another S3 account independently; there is no per-bucket OAuth consent screen.
 
-Place an HTTPS reverse proxy in front of the private listening address. Configure its public origin as \`public_url\`, without a trailing slash. Do not expose the plain HTTP listener directly on the public Internet.
+## Endpoints
 
-Remote endpoints:
-
-| Endpoint | Purpose |
+| Path | Purpose |
 | --- | --- |
-| \`/mcp\` | Authenticated Streamable HTTP (all original S3 tools) |
-| \`/.well-known/oauth-protected-resource\` | MCP protected-resource metadata |
-| \`/.well-known/oauth-protected-resource/mcp\` | MCP path-aware metadata |
-| \`/.well-known/oauth-authorization-server\` | OAuth authorization-server metadata |
-| \`/oauth/authorize\` | S3 credential login + OAuth authorization code |
-| \`/oauth/token\` | PKCE authorization-code exchange and refresh-token rotation |
-| \`/oauth/revoke\` | Token revocation |
+| `/mcp` | Authenticated Streamable HTTP |
+| `/.well-known/oauth-protected-resource` | OAuth resource discovery |
+| `/.well-known/oauth-protected-resource/mcp` | Resource discovery for MCP path |
+| `/.well-known/oauth-authorization-server` | OAuth authorization-server metadata |
+| `/oauth/authorize` | S3 login + authorization code |
+| `/oauth/token` | Code exchange + rotating refresh tokens |
+| `/oauth/revoke` | Revoke a connection's active token family |
 
-The OAuth client must use Authorization Code + PKCE S256, resource \`https://s3-mcp.example.com/mcp\`, and scope \`mcp:access\`. It must be configured with the exact pre-registered client ID and redirect URI. This design does not require hosting a CIMD document.
+The OAuth scope is `mcp:access` and the resource is the full public `/mcp` URL. These are not S3 bucket permissions.
 
-### Connecting S3 accounts
+## Security / lifecycle
 
-1. In the MCP client, add \`https://s3-mcp.example.com/mcp\` and configure the pre-registered OAuth public client.
-2. The OAuth login page accepts the S3 endpoint, region, access-key ID and secret access key.
-3. Leave endpoint blank for native AWS S3. Custom endpoints must appear in the administrator-configured \`allowed_s3_endpoints\` list.
-4. Validation calls \`ListBuckets\` by default. **For a restricted credential that cannot list buckets**, enter a known bucket name to validate using \`HeadBucket\`.
-5. After validation, the browser redirects with a one-use authorization code. The MCP client exchanges it using PKCE. Subsequent tool calls use the S3 credential associated with that OAuth connection.
+- Login tickets expire after 5 minutes; authorization codes after 60 seconds; access tokens after 1 hour; refresh tokens after 30 days (unless the server restarts sooner).
+- Tokens are checked on every MCP HTTP request. Refresh tokens rotate on use; a reused token invalidates the token family.
+- Login tickets are one-use, bound to an HTTP-only Secure SameSite cookie, and redirect URIs are matched exactly.
+- Custom S3 endpoint URLs must be administrator-allowlisted, preventing the login page from making requests to arbitrary URLs.
+- Token strings never include S3 credentials. S3 secrets are held in memory until all associated grants expire or the process is restarted.
+- This server is designed for a **single process**. There is no multi-replica session sharing and no persistence layer.
 
-AWS temporary session-token credentials are not supported by the upstream S3 configuration yet. This remote application deliberately does not alter the upstream core.
+## Verify
 
-## Security and operational notes
-
-- OAuth codes expire after 60 seconds, login tickets after 5 minutes, access tokens after 1 hour, and refresh tokens after 30 days.
-- S3 secret keys use XChaCha20-Poly1305 AEAD encryption at rest. The master key is 32 random bytes held in a separate mode-0600 file.
-- Authorization codes, access tokens, refresh tokens and login tickets are stored **as SHA-256 hashes**. Refresh tokens rotate on use.
-- The login form uses an HTTP-only, Secure, SameSite cookie and one-use server-side login ticket. OAuth redirect destinations are exact-match allowlisted.
-- The endpoint allowlist prevents arbitrary user-supplied S3 URLs / SSRF. Native AWS endpoints use the upstream AWS SDK endpoint resolver.
-- OAuth bearer tokens never contain the S3 secret. The remote executable does not log submitted secrets.
-- A token can only invoke operations through its corresponding S3 client. The underlying storage provider is the sole authority for bucket and action permissions.
-- For multiple replicas, this release uses an in-process MCP session manager; use sticky routing or one replica. The SQLite database is local and must be backed up securely.
-- A logout or disconnect should revoke both the active access and refresh tokens. Encrypted credentials remain stored for retention/recovery; database lifecycle management can be added without changing the OAuth protocol.
-- Do not place an unrelated authentication proxy in front of the OAuth endpoints without ensuring it preserves OAuth parameters, headers and redirects.
-
-## Tests
-
-\`\`\`sh
-cargo test --manifest-path remote/Cargo.toml
+```sh
 cargo check --manifest-path remote/Cargo.toml
-\`\`\`
-
-The independent \`remote\` crate keeps the upstream \`Cargo.toml\`, \`Cargo.lock\` and STDIO executable unchanged, minimizing future upstream merge conflicts.
+cargo test --manifest-path remote/Cargo.toml
+cargo clippy --manifest-path remote/Cargo.toml --all-targets -- -D warnings
+```
