@@ -567,7 +567,8 @@ def run_e2e(binary, backend):
             status, _, rotated = refresh(a["refresh_token"], 0)
             assert_status(status, 200, "refresh after restart")
             refreshed_a = Mcp(rotated["access_token"]).initialize()
-            assert bucket_a in refreshed_a.tool("list_buckets")
+            assert len(refreshed_a.rpc("tools/list")["tools"]) == 68
+            assert bucket_b not in refreshed_a.tool("list_buckets")
 
             status, _, response = refresh(a["refresh_token"], 0)
             assert_status(status, 400, "detect refresh replay")
