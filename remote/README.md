@@ -8,7 +8,7 @@ This optional OAuth + Streamable HTTP executable wraps the **unchanged** [rustfs
 - **Stateful across restarts.** S3 credentials and active OAuth access/refresh token state are stored together in **one encrypted state file**. The encryption key is a separate 32-byte file. No database server, SQL tables, new environment variables or background worker.
 - OAuth login tickets and authorization codes are intentionally short-lived and **only in memory**. A restart during an unfinished login requires repeating that login; already connected accounts stay connected.
 - OAuth access/refresh tokens are random opaque values, with hashes kept server-side. Refresh tokens rotate on use. Both token validation and token revocation persist across restarts.
-- Any OAuth-capable MCP client can connect **if pre-registered** with its client ID and exact redirect URI. Multiple clients may be configured simultaneously. The server uses Authorization Code + PKCE S256, without CIMD or dynamic client registration.
+- OAuth-capable MCP clients can connect by **CIMD** (Client ID Metadata Documents) if their metadata host is administrator-allowlisted, or by a pre-registered client ID and exact redirect URI. The server uses Authorization Code + PKCE S256. No dynamic registration database or DCR endpoint is required.
 
 ## Configuration
 
@@ -24,6 +24,10 @@ encryption_key_path = "/etc/s3-mcp/state.key"
 # Allow only explicitly trusted custom S3 endpoints.
 # Blank endpoint in the login form uses the AWS S3 SDK's native resolver.
 allowed_s3_endpoints = ["https://s3.example.com"]
+
+# Allow standard HTTPS client ID metadata from explicitly trusted MCP client hosts.
+# For other providers, add their exact metadata hostname; not a wildcard.
+cimd_allowed_hosts = ["chatgpt.com"]
 
 [[oauth_clients]]
 client_id = "desktop-client"
@@ -153,3 +157,11 @@ The upstream core, 68 tool implementations, and production MCP config are
 unchanged by the test matrix. Tests for the 68 tools do not certify every
 provider supports every optional S3 extension, nor do they verify compatibility
 with every hosted MCP client vendor.
+
+## CIMD interoperability
+
+The authorization-server metadata advertises `client_id_metadata_document_supported` when `cimd_allowed_hosts` is nonempty. For CIMD requests the server fetches the client's HTTPS metadata JSON without following redirects, limits it to 16 KiB, and checks the exact `client_id`, the supplied redirect URI, Authorization Code grant, `code` response type and support for public-client token auth (`none`).
+
+CIMD hostnames are exact DNS hosts, not domains/suffix patterns. The allowlist prevents arbitrary client-supplied URLs from being fetched by the MCP server. Example: `chatgpt.com` permits the standard ChatGPT metadata URL and per-callback metadata documents; it does **not** permit `chatgpt.com.evil.example` or `127.0.0.1`.
+
+If the client cannot use CIMD, provide its static `client_id` and `redirect_uris` under `[[oauth_clients]]`. OAuth grants and existing encrypted S3 connections remain durable across restarts. No change to S3 tools or S3 credentials is needed.

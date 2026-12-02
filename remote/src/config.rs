@@ -11,6 +11,10 @@ pub struct Config {
     pub state_path: PathBuf,
     pub encryption_key_path: PathBuf,
     pub oauth_clients: Vec<OAuthClient>,
+    // Administrators choose which hosts may publish OAuth client metadata.
+    // Exact host matching keeps a client-supplied URL from accessing internal services.
+    #[serde(default)]
+    pub cimd_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub allowed_s3_endpoints: Vec<String>,
 }
@@ -47,7 +51,25 @@ impl Config {
             self.public_url == self.public_url.trim_end_matches('/'),
             "public_url must not end with a slash"
         );
-        ensure!(!self.oauth_clients.is_empty(), "at least one pre-registered OAuth client is required");
+        ensure!(
+            !self.oauth_clients.is_empty() || !self.cimd_allowed_hosts.is_empty(),
+            "configure a pre-registered OAuth client or an allowed CIMD host"
+        );
+        for host in &self.cimd_allowed_hosts {
+            ensure!(
+                host == &host.to_ascii_lowercase()
+                    && host.contains('.')
+                    && host.parse::<std::net::IpAddr>().is_err()
+                    && host.split('.').all(|label| {
+                        !label.is_empty()
+                            && !label.starts_with('-')
+                            && !label.ends_with('-')
+                            && label.bytes().all(|b| b.is_ascii_lowercase()
+                                || b.is_ascii_digit() || b == b'-')
+                    }),
+                "CIMD allowed hosts must be valid lowercase public DNS hostnames"
+            );
+        }
         let mut ids = std::collections::HashSet::new();
         for client in &self.oauth_clients {
             ensure!(!client.client_id.trim().is_empty(), "OAuth client_id cannot be empty");
@@ -78,6 +100,26 @@ impl Config {
             client.client_id == client_id
                 && client.redirect_uris.iter().any(|uri| uri == redirect_uri)
         })
+    }
+
+    pub fn allows_cimd_client(&self, client_id: &str) -> bool {
+        let Ok(url) = Url::parse(client_id) else {
+            return false;
+        };
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && url.query().is_none()
+            && url.path() != "/"
+            && url.domain().is_some_and(|host| {
+                self.cimd_allowed_hosts.iter().any(|allowed| host == allowed)
+            })
+    }
+
+    pub fn supports_client_id(&self, client_id: &str) -> bool {
+        self.is_registered_client(client_id) || self.allows_cimd_client(client_id)
     }
 
     pub fn issuer(&self) -> &str {
@@ -140,6 +182,7 @@ mod tests {
             public_url: "https://s3.example.com".into(),
             state_path: "/tmp/oauth-state.enc".into(),
             encryption_key_path: "/tmp/master.key".into(),
+            cimd_allowed_hosts: vec!["chatgpt.com".into()],
             oauth_clients: vec![
                 OAuthClient {
                     client_id: "provider-a".into(),
@@ -178,6 +221,24 @@ mod tests {
         let mut duplicate = config.clone();
         duplicate.oauth_clients[1].client_id = "provider-a".into();
         assert!(duplicate.validate().is_err());
+    }
+
+    #[test]
+    fn cimd_client_id_requires_approved_https_host() {
+        let config = sample();
+        assert!(config.allows_cimd_client("https://chatgpt.com/oauth/client.json"));
+        assert!(config.allows_cimd_client("https://chatgpt.com/oauth/abc/client.json"));
+        assert!(!config.allows_cimd_client("https://evil.example/oauth/client.json"));
+        assert!(!config.allows_cimd_client("https://chatgpt.com.evil.example/oauth/client.json"));
+        assert!(!config.allows_cimd_client("http://chatgpt.com/oauth/client.json"));
+        assert!(!config.allows_cimd_client("https://chatgpt.com:8443/oauth/client.json"));
+        assert!(!config.allows_cimd_client("https://chatgpt.com@127.0.0.1/oauth/client.json"));
+        assert!(!config.allows_cimd_client("https://127.0.0.1/oauth/client.json"));
+        assert!(!config.allows_cimd_client("https://chatgpt.com/oauth/client.json?next=1"));
+        assert!(!config.allows_cimd_client("https://chatgpt.com/"));
+        let mut invalid = config.clone();
+        invalid.cimd_allowed_hosts = vec!["127.0.0.1".into()];
+        assert!(invalid.validate().is_err());
     }
 
     #[test]

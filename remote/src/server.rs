@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use axum::{
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
-use tracing::info;
+use tracing::{info, warn};
 use url::Url;
 
 use crate::{
@@ -58,6 +58,77 @@ struct LoginForm {
     access_key: String,
     secret_key: String,
     test_bucket: String,
+}
+
+#[derive(Deserialize)]
+struct ClientMetadata {
+    client_id: String,
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Vec<String>,
+    #[serde(default)]
+    response_types: Vec<String>,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Vec<String>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+}
+
+impl ClientMetadata {
+    fn valid_for(&self, client_id: &str, redirect_uri: &str) -> bool {
+        self.client_id == client_id
+            && self.redirect_uris.iter().any(|uri| uri == redirect_uri)
+            && self.grant_types.iter().any(|g| g == "authorization_code")
+            && self.response_types.iter().any(|r| r == "code")
+            && (self.token_endpoint_auth_methods_supported.iter().any(|m| m == "none")
+                || self.token_endpoint_auth_method.as_deref() == Some("none"))
+    }
+}
+
+async fn cimd_redirect_allowed(config: &Config, client_id: &str, redirect_uri: &str) -> bool {
+    if !config.allows_cimd_client(client_id) {
+        return false;
+    }
+    // Only administrator-allowlisted HTTPS hosts are fetched. No redirects,
+    // proxies, private-IP URLs, or user-selected ports are permitted.
+    let Ok(client) = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(4))
+        .no_proxy()
+        .build()
+    else {
+        return false;
+    };
+    let Ok(mut response) = client.get(client_id)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send().await
+    else {
+        warn!("CIMD client metadata fetch failed");
+        return false;
+    };
+    if !response.status().is_success()
+        || response.content_length().is_some_and(|n| n > 16_384)
+    {
+        warn!("CIMD client metadata returned invalid HTTP status or size");
+        return false;
+    }
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(bytes)) if body.len() + bytes.len() <= 16_384 => {
+                body.extend_from_slice(&bytes);
+            }
+            Ok(None) => break,
+            _ => {
+                warn!("CIMD client metadata body exceeds limit or could not be read");
+                return false;
+            }
+        }
+    }
+    serde_json::from_slice::<ClientMetadata>(&body)
+        .is_ok_and(|document| document.valid_for(client_id, redirect_uri))
 }
 
 pub async fn run(config: Config) -> Result<()> {
@@ -101,6 +172,8 @@ async fn authorization_metadata(State(app): State<Shared>) -> Json<Value> {
         "grant_types_supported":["authorization_code","refresh_token"],
         "code_challenge_methods_supported":["S256"],
         "token_endpoint_auth_methods_supported":["none"],
+        "client_id_metadata_document_supported":!c.cimd_allowed_hosts.is_empty(),
+        "authorization_response_iss_parameter_supported":true,
         "scopes_supported":["mcp:access"]
     }))
 }
@@ -176,7 +249,6 @@ button{{margin-top:22px;padding:12px 20px;cursor:pointer}}p{{color:#555}}
 async fn authorize(State(app): State<Shared>, Query(query): Query<AuthorizeQuery>) -> Response {
     let c = &app.config;
     if query.response_type != "code"
-        || !c.is_registered_redirect(&query.client_id, &query.redirect_uri)
         || query.code_challenge_method != "S256"
         || query.code_challenge.len() != 43
         || !query.code_challenge.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -184,6 +256,12 @@ async fn authorize(State(app): State<Shared>, Query(query): Query<AuthorizeQuery
         || query.scope.as_deref().is_some_and(|scope| scope != "mcp:access")
     {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if !c.is_registered_redirect(&query.client_id, &query.redirect_uri)
+        && !cimd_redirect_allowed(c, &query.client_id, &query.redirect_uri).await
+    {
+        warn!("OAuth client ID and redirect URI not accepted");
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_client");
     }
 
     let ticket = match app.store.create_pending(&PendingAuth {
@@ -257,6 +335,7 @@ async fn login(State(app): State<Shared>, headers: HeaderMap, Form(input): Form<
     {
         let mut q = redirect.query_pairs_mut();
         q.append_pair("code",&code);
+        q.append_pair("iss",app.config.issuer());
         if let Some(state) = state { q.append_pair("state",&state); }
     }
     let mut response = Redirect::to(redirect.as_str()).into_response();
@@ -268,7 +347,7 @@ async fn login(State(app): State<Shared>, headers: HeaderMap, Form(input): Form<
 
 async fn token(State(app): State<Shared>, Form(form): Form<HashMap<String,String>>) -> Response {
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
-    if !app.config.is_registered_client(client) {
+    if !app.config.supports_client_id(client) {
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let result: Result<Option<TokenPair>> = match form.get("grant_type").map(String::as_str) {
@@ -303,7 +382,7 @@ async fn token(State(app): State<Shared>, Form(form): Form<HashMap<String,String
 
 async fn revoke(State(app): State<Shared>, Form(form): Form<HashMap<String,String>>) -> Response {
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
-    if !app.config.is_registered_client(client) {
+    if !app.config.supports_client_id(client) {
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let token = form.get("token").map(String::as_str).unwrap_or("");
@@ -383,12 +462,50 @@ mod tests {
             oauth_clients:vec![
                 crate::config::OAuthClient {client_id:"e2e-client".into(),redirect_uris:vec!["https://client.example.com/cb".into()]},
             ],
+            cimd_allowed_hosts: vec!["chatgpt.com".into()],
             allowed_s3_endpoints:vec![],
         };
         let response = challenge(&c);
         assert_eq!(response.status(),StatusCode::UNAUTHORIZED);
         assert!(response.headers().get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap()
             .contains("https://mcp.example.com/.well-known/oauth-protected-resource"));
+    }
+
+    #[test]
+    fn cimd_requires_exact_client_id_redirect_and_public_method() {
+        let raw = serde_json::json!({
+            "client_id": "https://chatgpt.com/oauth/client.json",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_methods_supported": ["none", "private_key_jwt"],
+            "token_endpoint_auth_method": "private_key_jwt"
+        });
+        let document: ClientMetadata = serde_json::from_value(raw).unwrap();
+        assert!(document.valid_for(
+            "https://chatgpt.com/oauth/client.json",
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ));
+        assert!(!document.valid_for("https://evil.example/client.json",
+            "https://chatgpt.com/connector_platform_oauth_redirect"));
+        assert!(!document.valid_for("https://chatgpt.com/oauth/client.json",
+            "https://evil.example/callback"));
+        let mut signed_only: ClientMetadata = serde_json::from_value(serde_json::json!({
+            "client_id": "https://chatgpt.com/oauth/client.json",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "grant_types": ["authorization_code"],
+            "response_types": ["code"],
+            "token_endpoint_auth_methods_supported": ["private_key_jwt"]
+        })).unwrap();
+        assert!(!signed_only.valid_for(
+            "https://chatgpt.com/oauth/client.json",
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ));
+        signed_only.token_endpoint_auth_methods_supported.push("none".into());
+        assert!(signed_only.valid_for(
+            "https://chatgpt.com/oauth/client.json",
+            "https://chatgpt.com/connector_platform_oauth_redirect"
+        ));
     }
 
     #[test]
