@@ -123,3 +123,33 @@ python3 remote/tests/e2e.py --backend silo \
 This is **core S3 E2E coverage**, not a claim that all 68 tools are executed against every backend. Features such as replication, Object Lock, notifications and website hosting differ by provider and require separate capability-specific coverage.
 
 **Client interoperability:** pre-registration works for MCP clients that can configure a public OAuth client ID and exact callback URI. Supporting arbitrary previously unknown clients automatically would require a separate client-discovery/registration mechanism (CIMD or DCR), which is intentionally outside this small self-hosted implementation.
+
+
+## Complete 68-tool matrix
+
+The [Remote OAuth GitHub Actions workflow](../.github/workflows/remote-oauth.yml)
+uses one compiled executable artifact and **16 independent E2E matrix jobs**:
+eight API groups on each of two independent S3-compatible backends (Silo and SeaweedFS).
+Each matrix job uses disposable S3 credentials and calls actual S3 APIs through
+OAuth-authenticated Streamable HTTP MCP, not mocks.
+
+Groups: core CRUD (19), bucket policy/ACL (9), bucket configuration (12),
+bucket extras (9), object extras (4), versioning/Object Lock (10),
+replication (3), multipart extensions (2). The aggregate job enforces that
+each backend reports a result for **every one of the 68 tools**, with no overlap,
+and publishes individual JSON artifacts and a combined Markdown report.
+
+Results are deliberately distinguished:
+- **PASS** means the tool succeeded (including a successful read of a missing
+  optional S3 configuration).
+- **UNSUPPORTED** means the S3 backend returned a recognized
+  not-implemented/not-supported error. It does **not** mean the tool passed.
+- **PRECONDITION** means a valid S3 request was rejected because the disposable
+  backend does not have an externally configured replication/notification target.
+  It does **not** mean the requested operation completed.
+- **FAIL** or missing coverage fails CI.
+
+The upstream core, 68 tool implementations, and production MCP config are
+unchanged by the test matrix. Tests for the 68 tools do not certify every
+provider supports every optional S3 extension, nor do they verify compatibility
+with every hosted MCP client vendor.

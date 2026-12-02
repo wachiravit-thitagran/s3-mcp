@@ -40,6 +40,7 @@ ACCOUNTS = (
 )
 
 PROTOCOL = "2025-11-25"
+CALLED_TOOLS = set()
 
 
 def assert_status(actual, expected, description):
@@ -268,6 +269,7 @@ class Mcp:
         return self
 
     def tool(self, name, arguments=None, *, expect_failure=False):
+        CALLED_TOOLS.add(name)
         response = self.rpc("tools/call", {"name": name, "arguments": arguments or {}})
         output = "\n".join(
             part.get("text", "") for part in response.get("content", []) if part.get("type") == "text"
@@ -357,6 +359,7 @@ def verify_s3_operations(a, b, work_dir):
     assert bucket_a in listing_a and bucket_b not in listing_a, listing_a
     assert bucket_b in listing_b and bucket_a not in listing_b, listing_b
     assert "Bucket found" in client_a.tool("head_bucket", {"bucket_name": bucket_a})
+    assert bucket_a in client_a.tool("get_bucket_location", {"bucket_name": bucket_a})
 
     # Even if the caller supplies the other account's bucket name, the
     # underlying S3 credentials must not allow cross-account access.
@@ -462,7 +465,7 @@ def verify_s3_operations(a, b, work_dir):
     return client_a, client_b, bucket_a, bucket_b, payload
 
 
-def run_e2e(binary, backend):
+def run_e2e(binary, backend, group="core"):
     for idx, (endpoint, _, _) in enumerate(ACCOUNTS):
         wait_for_s3_port(endpoint, f"S3 account {idx + 1}")
 
@@ -513,6 +516,15 @@ def run_e2e(binary, backend):
         try:
             print(f"[E2E:{backend}] start OAuth MCP and two independent S3 servers", flush=True)
             start()
+            from tool_matrix import GROUPS, run_group, verify_core_coverage, verify_inventory
+            assert group in GROUPS, f"unknown matrix group: {group}"
+            if group != "core":
+                print(f"[E2E:{backend}/{group}] run per-tool S3 operations", flush=True)
+                token = connect_account(ACCOUNTS[0], 0)
+                client = Mcp(token["access_token"]).initialize()
+                run_group(client, group, backend, root)
+                print(f"PASS: all {len(GROUPS[group])} tool calls attempted in {group}", flush=True)
+                return
             print("[E2E] discovery, unauthenticated requests and negative OAuth tests", flush=True)
             verify_discovery_and_unauthenticated()
             print("[E2E] connect two distinct S3 accounts using OAuth + PKCE", flush=True)
@@ -520,6 +532,7 @@ def run_e2e(binary, backend):
             b = connect_account(ACCOUNTS[1], 1)
             print("[E2E] initialize MCP, check 68 tools and read/write S3", flush=True)
             old_a, _, bucket_a, bucket_b, payload = verify_s3_operations(a, b, root)
+            verify_inventory(old_a)
 
             assert state_path.exists(), "encrypted state was not written"
             data = state_path.read_bytes()
@@ -598,6 +611,7 @@ def run_e2e(binary, backend):
             }, headers={"Authorization": "Bearer " + b["access_token"],
                         "Accept": "application/json, text/event-stream"})
             assert_status(status, 401, "revocation survived restart")
+            verify_core_coverage(CALLED_TOOLS, backend)
             print("PASS: OAuth + MCP + two S3 stores + restart + refresh/revoke", flush=True)
         except Exception:
             log.flush()
@@ -616,5 +630,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--backend", choices=("silo", "seaweedfs"), required=True)
+    parser.add_argument("--group", choices=(
+        "core", "policy_acl", "bucket_config", "bucket_extras",
+        "object_extras", "version_lock", "replication", "multipart_extra",
+    ), default="core")
     args = parser.parse_args()
-    run_e2e(args.binary.resolve(), args.backend)
+    run_e2e(args.binary.resolve(), args.backend, args.group)
