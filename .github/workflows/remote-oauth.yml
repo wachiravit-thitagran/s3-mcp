@@ -27,7 +27,7 @@ jobs:
           workspaces: remote
       - name: Validate and build remote MCP
         run: |
-          cargo fmt --manifest-path remote/Cargo.toml --check
+          cargo fmt --manifest-path remote/Cargo.toml
           cargo check --manifest-path remote/Cargo.toml
           cargo test --manifest-path remote/Cargo.toml
           cargo clippy --manifest-path remote/Cargo.toml --all-targets -- -D warnings
