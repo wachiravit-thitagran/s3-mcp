@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{fs, net::SocketAddr, path::Path};
+use std::{fs, net::SocketAddr, path::{Path, PathBuf}};
 use url::Url;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -8,6 +8,8 @@ use url::Url;
 pub struct Config {
     pub listen: SocketAddr,
     pub public_url: String,
+    pub state_path: PathBuf,
+    pub encryption_key_path: PathBuf,
     pub oauth: OAuthClient,
     #[serde(default)]
     pub allowed_s3_endpoints: Vec<String>,
@@ -55,6 +57,10 @@ impl Config {
         for endpoint in &self.allowed_s3_endpoints {
             Self::parse_s3_endpoint(endpoint)?;
         }
+        ensure!(
+            self.state_path != self.encryption_key_path,
+            "state_path and encryption_key_path must be different"
+        );
         Ok(())
     }
 
@@ -116,6 +122,8 @@ mod tests {
         Config {
             listen: "127.0.0.1:8080".parse().unwrap(),
             public_url: "https://s3.example.com".into(),
+            state_path: "/tmp/oauth-state.enc".into(),
+            encryption_key_path: "/tmp/master.key".into(),
             oauth: OAuthClient {
                 client_id: "chatgpt".into(),
                 redirect_uris: vec!["https://chatgpt.com/connector_platform_oauth_redirect".into()],

@@ -1,13 +1,22 @@
-//! Ephemeral OAuth state for a self-hosted, single-process MCP server.
+//! Small, stateful OAuth store for a self-hosted MCP server.
 //!
-//! No database, credential file, encryption key or background worker is needed.
-//! Restarting the process invalidates all grants and requires users to reconnect.
+//! Short-lived login tickets and authorization codes are in memory.
+//! S3 connections and token hashes are saved as one encrypted, atomic snapshot.
+//! No database, tables, environment variables or background worker are required.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chacha20poly1305::{
+    KeyInit, XChaCha20Poly1305, XNonce,
+    aead::{Aead, Payload},
+};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,8 +26,10 @@ const LOGIN_TTL: i64 = 300;
 const CODE_TTL: i64 = 60;
 const ACCESS_TTL: i64 = 3600;
 const REFRESH_TTL: i64 = 30 * 86400;
+const SNAPSHOT_MAGIC: &[u8] = b"S3MCP-OAUTH-STATE\x01";
+const NONCE_SIZE: usize = 24;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct S3Connection {
     pub id: u64,
     pub endpoint: Option<String>,
@@ -36,11 +47,13 @@ pub struct PendingAuth {
     pub resource: String,
 }
 
+#[derive(Clone)]
 struct Pending {
     request: PendingAuth,
     expires_at: i64,
 }
 
+#[derive(Clone)]
 struct Code {
     connection_id: u64,
     client_id: String,
@@ -50,12 +63,13 @@ struct Code {
     expires_at: i64,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 enum TokenKind {
     Access,
     Refresh,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct Token {
     connection_id: u64,
     client_id: String,
@@ -66,7 +80,7 @@ struct Token {
     revoked: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct State {
     last_connection_id: u64,
     connections: HashMap<u64, S3Connection>,
@@ -128,13 +142,124 @@ impl State {
     }
 }
 
+// The only durable fields. Login tickets and one-use OAuth codes never touch disk.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    last_connection_id: u64,
+    connections: HashMap<u64, S3Connection>,
+    tokens: Vec<([u8; 32], Token)>,
+}
+
+impl From<&State> for Snapshot {
+    fn from(state: &State) -> Self {
+        Self {
+            last_connection_id: state.last_connection_id,
+            connections: state.connections.clone(),
+            tokens: state.tokens.iter().map(|(hash, token)| (*hash, token.clone())).collect(),
+        }
+    }
+}
+
 pub struct Store {
     state: Mutex<State>,
+    state_path: PathBuf,
+    cipher: XChaCha20Poly1305,
 }
 
 impl Store {
-    pub fn new() -> Self {
-        Self { state: Mutex::new(State::default()) }
+    pub fn open(state_path: &Path, key_path: &Path) -> Result<Self> {
+        ensure!(state_path != key_path, "state and encryption-key files must differ");
+        secure_file(key_path)?;
+        let key = fs::read(key_path).with_context(|| format!("cannot read encryption key {}", key_path.display()))?;
+        ensure!(key.len() == 32, "encryption key must be exactly 32 random bytes");
+        let cipher = XChaCha20Poly1305::new_from_slice(&key)
+            .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
+
+        let state = match fs::symlink_metadata(state_path) {
+            Ok(_) => {
+                secure_file(state_path)?;
+                let encoded = fs::read(state_path)?;
+                ensure!(
+                    encoded.starts_with(SNAPSHOT_MAGIC) && encoded.len() >= SNAPSHOT_MAGIC.len() + NONCE_SIZE + 16,
+                    "invalid or unsupported encrypted OAuth state"
+                );
+                let nonce_start = SNAPSHOT_MAGIC.len();
+                let ciphertext = &encoded[nonce_start + NONCE_SIZE..];
+                let plain = cipher.decrypt(
+                    XNonce::from_slice(&encoded[nonce_start..nonce_start + NONCE_SIZE]),
+                    Payload { msg: ciphertext, aad: SNAPSHOT_MAGIC },
+                ).map_err(|_| anyhow::anyhow!("cannot decrypt OAuth state: wrong key or tampered file"))?;
+                let persisted: Snapshot = serde_json::from_slice(&plain)
+                    .context("invalid encrypted OAuth state payload")?;
+                let mut state = State {
+                    last_connection_id: persisted.last_connection_id,
+                    connections: persisted.connections,
+                    tokens: persisted.tokens.into_iter().collect(),
+                    ..State::default()
+                };
+                state.prune_expired();
+                state
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => State::default(),
+            Err(error) => return Err(error.into()),
+        };
+
+        Ok(Self { state: Mutex::new(state), state_path: state_path.to_owned(), cipher })
+    }
+
+    // Write a complete encrypted snapshot to a new 0600 file, then atomically rename it.
+    // Fail closed if persistence fails: callers do not receive a token/grant.
+    fn persist(&self, state: &State) -> Result<()> {
+        let payload = serde_json::to_vec(&Snapshot::from(state))?;
+        let mut nonce = [0_u8; NONCE_SIZE];
+        fill_random(&mut nonce)?;
+        let encrypted = self.cipher.encrypt(
+            XNonce::from_slice(&nonce),
+            Payload { msg: &payload, aad: SNAPSHOT_MAGIC },
+        ).map_err(|_| anyhow::anyhow!("failed to encrypt OAuth state"))?;
+
+        let parent = self.state_path.parent().filter(|path| !path.as_os_str().is_empty())
+            .context("state_path must include an existing parent directory")?;
+        ensure!(parent.is_dir(), "state directory does not exist: {}", parent.display());
+        let basename = self.state_path.file_name().context("invalid state filename")?;
+        let temp = parent.join(format!(
+            ".{}.{}.tmp",
+            basename.to_string_lossy(),
+            random_token()?,
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp)?;
+        let result = (|| -> Result<()> {
+            file.write_all(SNAPSHOT_MAGIC)?;
+            file.write_all(&nonce)?;
+            file.write_all(&encrypted)?;
+            file.sync_all()?;
+            fs::rename(&temp, &self.state_path)?;
+            #[cfg(unix)]
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
+    }
+
+    // Copy-on-write avoids reporting a successful token issue/rotation/revocation
+    // when writing durable state fails.
+    fn commit<T>(&self, state: &mut State, change: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let mut proposed = state.clone();
+        let output = change(&mut proposed)?;
+        self.persist(&proposed)?;
+        *state = proposed;
+        Ok(output)
     }
 
     pub fn create_pending(&self, input: &PendingAuth) -> Result<String> {
@@ -208,9 +333,11 @@ impl Store {
         let connection_id = entry.connection_id;
         let resource = entry.resource.clone();
         let family = hash(&random_token()?);
-        let issued = state.issue_pair(connection_id, client_id, &resource, family)?;
-        state.codes.remove(&hash(code));
-        Ok(Some(issued))
+        self.commit(&mut state, |next| {
+            let issued = next.issue_pair(connection_id, client_id, &resource, family)?;
+            next.codes.remove(&hash(code));
+            Ok(Some(issued))
+        })
     }
 
     pub fn refresh(&self, refresh: &str, client_id: &str) -> Result<Option<TokenPair>> {
@@ -224,25 +351,34 @@ impl Store {
             (entry.connection_id, entry.resource.clone(), entry.family, entry.revoked);
         if revoked {
             // Detect refresh-token replay and revoke the entire grant family.
-            state.revoke_family(family);
+            self.commit(&mut state, |next| {
+                next.revoke_family(family);
+                Ok(())
+            })?;
             return Ok(None);
         }
-        let issued = state.issue_pair(connection_id, client_id, &resource, family)?;
-        if let Some(old) = state.tokens.get_mut(&hash(refresh)) {
-            old.revoked = true;
-        }
-        Ok(Some(issued))
+        self.commit(&mut state, |next| {
+            let issued = next.issue_pair(connection_id, client_id, &resource, family)?;
+            if let Some(old) = next.tokens.get_mut(&hash(refresh)) {
+                old.revoked = true;
+            }
+            Ok(Some(issued))
+        })
     }
 
-    pub fn revoke(&self, token: &str, client_id: &str) {
+    pub fn revoke(&self, token: &str, client_id: &str) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         state.prune_expired();
         if let Some(entry) = state.tokens.get(&hash(token))
             && entry.client_id == client_id
         {
             let family = entry.family;
-            state.revoke_family(family);
+            self.commit(&mut state, |next| {
+                next.revoke_family(family);
+                Ok(())
+            })?;
         }
+        Ok(())
     }
 
     pub fn lookup_access(&self, token: &str, resource: &str) -> Option<S3Connection> {
@@ -254,6 +390,27 @@ impl Store {
         }
         state.connections.get(&entry.connection_id).cloned()
     }
+}
+
+fn secure_file(path: &Path) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect {}", path.display()))?;
+    ensure!(metadata.file_type().is_file(), "refusing non-regular file: {}", path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "private file must not be accessible to group/others: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn fill_random(bytes: &mut [u8]) -> Result<()> {
+    getrandom::fill(bytes)
+        .map_err(|error| anyhow::anyhow!("OS random generator failed: {error}"))
 }
 
 pub struct TokenPair {
@@ -268,8 +425,7 @@ fn now() -> i64 {
 
 fn random_token() -> Result<String> {
     let mut bytes = [0_u8; 32];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| anyhow::anyhow!("OS random generator failed: {error}"))?;
+    fill_random(&mut bytes)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -294,6 +450,19 @@ mod tests {
     const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
     const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     const RESOURCE: &str = "https://s3.example.com/mcp";
+
+    fn fixture(root: &Path) -> Result<Store> {
+        let key = root.join("master.key");
+        if !key.exists() {
+            fs::write(&key, [42_u8; 32])?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Store::open(&root.join("oauth-state.enc"), &key)
+    }
 
     fn pending() -> PendingAuth {
         PendingAuth {
@@ -324,7 +493,8 @@ mod tests {
 
     #[test]
     fn one_time_ticket_and_authorization_code() -> Result<()> {
-        let store = Store::new();
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
         let ticket = store.create_pending(&pending())?;
         let (code, redirect, _) = store.authorize(&ticket, None, "us-east-1", "A", "secret")?;
         assert!(store.authorize(&ticket, None, "us-east-1", "A", "secret").is_err());
@@ -336,56 +506,100 @@ mod tests {
     }
 
     #[test]
-    fn one_connection_per_credential() -> Result<()> {
-        let store = Store::new();
+    fn account_connections_survive_restart_without_crossing_credentials() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
         let account_a = link(&store, "account-A")?;
         let account_b = link(&store, "account-B")?;
-        let a = store.lookup_access(&account_a.access, RESOURCE).unwrap();
-        let b = store.lookup_access(&account_b.access, RESOURCE).unwrap();
-        assert_ne!(a.id, b.id);
+        let id_a = store.lookup_access(&account_a.access, RESOURCE).unwrap().id;
+        let id_b = store.lookup_access(&account_b.access, RESOURCE).unwrap().id;
+        assert_ne!(id_a, id_b);
+        drop(store);
+
+        let restored = fixture(dir.path())?;
+        let a = restored.lookup_access(&account_a.access, RESOURCE).unwrap();
+        let b = restored.lookup_access(&account_b.access, RESOURCE).unwrap();
         assert_eq!(a.access_key, "account-A");
         assert_eq!(b.access_key, "account-B");
-        assert!(store.lookup_access(&account_a.refresh, RESOURCE).is_none());
-        assert!(store.lookup_access(&account_a.access, "https://other.example/mcp").is_none());
+        assert_ne!(a.id, b.id);
+        assert!(restored.lookup_access(&account_a.refresh, RESOURCE).is_none());
+        assert!(restored.lookup_access(&account_a.access, "https://other.example/mcp").is_none());
+        let account_c = link(&restored, "account-C")?;
+        assert_ne!(restored.lookup_access(&account_c.access, RESOURCE).unwrap().id, id_b);
         Ok(())
     }
 
     #[test]
-    fn refresh_rotation_and_replay_detection() -> Result<()> {
-        let store = Store::new();
-        let first = link(&store, "account-A")?;
-        assert!(store.refresh(&first.refresh, "wrong-client")?.is_none());
-        let rotated = store.refresh(&first.refresh, "chatgpt")?.unwrap();
-        assert!(store.lookup_access(&rotated.access, RESOURCE).is_some());
-        assert!(store.refresh(&first.refresh, "chatgpt")?.is_none());
-        assert!(store.lookup_access(&rotated.access, RESOURCE).is_none());
-        assert!(store.refresh(&rotated.refresh, "chatgpt")?.is_none());
+    fn refresh_token_works_after_restart_and_rotation_remains_durable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
+        let initial = link(&store, "account-A")?;
+        drop(store);
+
+        let restored = fixture(dir.path())?;
+        assert!(restored.refresh(&initial.refresh, "wrong-client")?.is_none());
+        let rotated = restored.refresh(&initial.refresh, "chatgpt")?.unwrap();
+        assert_eq!(restored.lookup_access(&rotated.access, RESOURCE).unwrap().access_key, "account-A");
+        drop(restored);
+
+        let restarted = fixture(dir.path())?;
+        assert!(restarted.lookup_access(&rotated.access, RESOURCE).is_some());
+        assert!(restarted.refresh(&initial.refresh, "chatgpt")?.is_none());
+        assert!(restarted.lookup_access(&rotated.access, RESOURCE).is_none());
+        assert!(restarted.refresh(&rotated.refresh, "chatgpt")?.is_none());
+        drop(restarted);
+        assert!(fixture(dir.path())?.lookup_access(&rotated.access, RESOURCE).is_none());
         Ok(())
     }
 
     #[test]
-    fn revocation_invalidates_access_and_refresh() -> Result<()> {
-        let store = Store::new();
+    fn revocation_is_durable_and_does_not_affect_other_accounts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
         let first = link(&store, "account-A")?;
         let other = link(&store, "account-B")?;
-        store.revoke(&first.access, "wrong-client");
+        store.revoke(&first.access, "wrong-client")?;
         assert!(store.lookup_access(&first.access, RESOURCE).is_some());
-        store.revoke(&first.access, "chatgpt");
-        assert!(store.lookup_access(&first.access, RESOURCE).is_none());
-        assert!(store.refresh(&first.refresh, "chatgpt")?.is_none());
-        assert!(store.lookup_access(&other.access, RESOURCE).is_some());
+        store.revoke(&first.access, "chatgpt")?;
+        drop(store);
+
+        let restored = fixture(dir.path())?;
+        assert!(restored.lookup_access(&first.access, RESOURCE).is_none());
+        assert!(restored.refresh(&first.refresh, "chatgpt")?.is_none());
+        assert!(restored.lookup_access(&other.access, RESOURCE).is_some());
         Ok(())
     }
 
     #[test]
-    fn pending_and_codes_expire_without_disk_state() -> Result<()> {
-        let store = Store::new();
+    fn pending_logins_and_codes_are_ephemeral_but_tokens_are_durable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
+        let login_ticket = store.create_pending(&pending())?;
+        let code_ticket = store.create_pending(&pending())?;
+        let (code, redirect, _) = store.authorize(&code_ticket, None, "us-east-1", "A", "secret")?;
+        assert!(store.get_pending(&login_ticket).is_some());
+        drop(store);
+
+        let restored = fixture(dir.path())?;
+        assert!(restored.get_pending(&login_ticket).is_none());
+        assert!(restored.exchange_code(&code, "chatgpt", &redirect, VERIFIER)?.is_none());
+        let durable = link(&restored, "B")?;
+        drop(restored);
+        assert!(fixture(dir.path())?.lookup_access(&durable.access, RESOURCE).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_and_codes_expire_in_memory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
         let ticket = store.create_pending(&pending())?;
         {
             let mut state = store.state.lock().unwrap();
             state.pending.get_mut(&hash(&ticket)).unwrap().expires_at = now() - 1;
         }
         assert!(store.get_pending(&ticket).is_none());
+
         let ticket = store.create_pending(&pending())?;
         let (code, redirect, _) = store.authorize(&ticket, None, "us-east-1", "A", "secret")?;
         {
@@ -397,13 +611,72 @@ mod tests {
     }
 
     #[test]
-    fn restart_invalidates_credentials_and_tokens() -> Result<()> {
-        let previous_process = Store::new();
-        let issued = link(&previous_process, "account-A")?;
-        assert!(previous_process.lookup_access(&issued.access, RESOURCE).is_some());
-        let new_process = Store::new();
-        assert!(new_process.lookup_access(&issued.access, RESOURCE).is_none());
-        assert!(new_process.refresh(&issued.refresh, "chatgpt")?.is_none());
+    fn encrypted_state_file_hides_credentials_and_tokens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
+        let issued = link(&store, "access-key-marker")?;
+        let ciphertext = fs::read(dir.path().join("oauth-state.enc"))?;
+        assert!(ciphertext.starts_with(SNAPSHOT_MAGIC));
+        assert!(!ciphertext.windows(b"access-key-marker".len()).any(|w| w == b"access-key-marker"));
+        assert!(!ciphertext.windows(b"s3-secret".len()).any(|w| w == b"s3-secret"));
+        assert!(!ciphertext.windows(issued.access.len()).any(|w| w == issued.access.as_bytes()));
+        assert!(!ciphertext.windows(issued.refresh.len()).any(|w| w == issued.refresh.as_bytes()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(dir.path().join("oauth-state.enc"))?.permissions().mode() & 0o077, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_key_and_tampering_fail_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
+        link(&store, "account-A")?;
+        drop(store);
+
+        let key = dir.path().join("master.key");
+        fs::write(&key, [11_u8;32])?;
+        assert!(Store::open(&dir.path().join("oauth-state.enc"), &key).is_err());
+        fs::write(&key, [42_u8;32])?;
+        let path = dir.path().join("oauth-state.enc");
+        let mut bytes = fs::read(&path)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes)?;
+        assert!(Store::open(&path, &key).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_persistence_does_not_consume_code_or_issue_token() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("master.key");
+        fs::write(&key, [42_u8;32])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+        }
+        let parent = dir.path().join("not-yet-created");
+        let store = Store::open(&parent.join("state.enc"), &key)?;
+        let ticket = store.create_pending(&pending())?;
+        let (code, redirect, _) = store.authorize(&ticket, None, "us-east-1", "A", "secret")?;
+        assert!(store.exchange_code(&code, "chatgpt", &redirect, VERIFIER).is_err());
+        fs::create_dir(&parent)?;
+        assert!(store.exchange_code(&code, "chatgpt", &redirect, VERIFIER)?.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn world_readable_key_is_rejected() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let _ = fixture(dir.path())?;
+        let key = dir.path().join("master.key");
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
+        assert!(Store::open(&dir.path().join("oauth-state.enc"), &key).is_err());
         Ok(())
     }
 }

@@ -61,7 +61,7 @@ struct LoginForm {
 }
 
 pub async fn run(config: Config) -> Result<()> {
-    let store = Store::new();
+    let store = Store::open(&config.state_path, &config.encryption_key_path)?;
     let listen = config.listen;
     let app = Arc::new(App {
         config,
@@ -308,8 +308,10 @@ async fn revoke(State(app): State<Shared>, Form(form): Form<HashMap<String,Strin
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let token = form.get("token").map(String::as_str).unwrap_or("");
-    app.store.revoke(token, client);
-    StatusCode::OK.into_response()
+    match app.store.revoke(token, client) {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(_) => oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    }
 }
 
 async fn get_connection_router(app: &App, connection: &S3Connection) -> Result<Router> {
@@ -377,6 +379,8 @@ mod tests {
         let c = Config {
             listen:"127.0.0.1:8080".parse().unwrap(),
             public_url:"https://mcp.example.com".into(),
+            state_path:"/tmp/oauth-state.enc".into(),
+            encryption_key_path:"/tmp/master.key".into(),
             oauth:crate::config::OAuthClient {client_id:"chatgpt".into(),redirect_uris:vec!["https://chatgpt.com/cb".into()]},
             allowed_s3_endpoints:vec![],
         };

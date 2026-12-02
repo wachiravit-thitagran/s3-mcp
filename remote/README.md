@@ -1,77 +1,104 @@
 # Remote S3 OAuth (self-hosted)
 
-A small, optional OAuth + Streamable HTTP executable around the **unchanged** [rustfs/mcp](https://github.com/rustfs/mcp) S3 tools. The upstream STDIO server and all S3 operations are unchanged.
+This optional OAuth + Streamable HTTP executable wraps the **unchanged** [rustfs/mcp](https://github.com/rustfs/mcp) S3 tools. The upstream STDIO server and all S3 operations remain unchanged.
 
 ## Design
 
-- **One OAuth connection = one S3 credential.** The S3 provider determines which buckets and operations are accessible. No duplicate bucket-policy model, tool profiles, or provider-specific code.
-- **Memory-only authentication state.** S3 credentials, pending logins, authorization codes, access tokens, and refresh tokens remain in process memory only. **No SQL tables, database, master key, files, or credentials-at-rest.**
-- **Important tradeoff:** restarting the remote server invalidates every OAuth token and S3 connection. Users must connect their S3 accounts again. This is intentional for a minimal self-hosted deployment.
-- Access and refresh tokens are random opaque values. The server stores only their hashes, not their plaintext. A separate in-memory MCP session manager is used per connection.
-- A pre-registered public OAuth client (client ID + exact redirect URI) uses Authorization Code with PKCE S256. No CIMD or dynamic client registration.
+- **One OAuth connection = one S3 credential.** S3 itself determines which buckets and operations the credential can use. No duplicate bucket policy, tool profiles or backend-specific integration.
+- **Stateful across restarts.** S3 credentials and active OAuth access/refresh token state are stored together in **one encrypted state file**. The encryption key is a separate 32-byte file. No database server, SQL tables, new environment variables or background worker.
+- OAuth login tickets and authorization codes are intentionally short-lived and **only in memory**. A restart during an unfinished login requires repeating that login; already connected accounts stay connected.
+- OAuth access/refresh tokens are random opaque values, with hashes kept server-side. Refresh tokens rotate on use. Both token validation and token revocation persist across restarts.
+- A pre-registered public OAuth client (client ID + exact redirect URI) uses Authorization Code with PKCE S256. No CIMD or dynamic registration.
 
 ## Configuration
 
-Pass a single TOML configuration file path to the remote executable; no new environment variables are introduced.
+The remote executable receives one TOML configuration file path, with no new environment variables:
 
-```toml
+\`\`\`toml
 listen = "127.0.0.1:8080"
 public_url = "https://s3-mcp.example.com"
 
+state_path = "/var/lib/s3-mcp/oauth-state.enc"
+encryption_key_path = "/etc/s3-mcp/state.key"
+
 # Allow only explicitly trusted custom S3 endpoints.
-# An empty value in the login form uses AWS S3 SDK endpoint resolution.
+# Blank endpoint in the login form uses the AWS S3 SDK's native resolver.
 allowed_s3_endpoints = ["https://s3.example.com"]
 
 [oauth]
 client_id = "your-pre-registered-public-client-id"
 redirect_uris = ["https://your-client.example.com/oauth/callback"]
-```
+\`\`\`
 
-Run:
+Create the state directory and the **one-time encryption key** before starting (on Linux):
 
-```sh
-cargo run --manifest-path remote/Cargo.toml --release -- /path/to/remote.toml
-```
+\`\`\`sh
+sudo install -d -m 0700 /etc/s3-mcp /var/lib/s3-mcp
+sudo sh -c 'umask 077; head -c 32 /dev/urandom > /etc/s3-mcp/state.key'
+sudo chmod 0600 /etc/s3-mcp/state.key
+\`\`\`
 
-Put an HTTPS reverse proxy in front of the private listener. Never expose the plain HTTP listener directly to the public internet. The configured `public_url` must match the public HTTPS origin without a trailing slash.
+Run the executable as an account that can read the key and write the state directory:
 
-## Connect an S3 account
+\`\`\`sh
+cargo run --manifest-path remote/Cargo.toml --release -- /etc/s3-mcp/remote.toml
+\`\`\`
 
-1. In your MCP client, use the server URL `https://s3-mcp.example.com/mcp` and the pre-registered OAuth client.
-2. The OAuth authorization page asks for S3 endpoint, region, access key ID, and secret access key.
-3. Leave endpoint blank for AWS S3. For compatible storage, the administrator must explicitly list the endpoint in `allowed_s3_endpoints`.
-4. The server checks credentials with `ListBuckets`, or with `HeadBucket` for an optional named bucket if the account has no `ListBuckets` permission.
-5. The browser returns a one-time authorization code. The client exchanges it with PKCE; subsequent requests use the matching in-memory S3 connection.
+Place an HTTPS reverse proxy in front of the private listener. Do **not** expose the plain HTTP listener publicly.
 
-You can connect another S3 account independently; there is no per-bucket OAuth consent screen.
+### What survives restart?
+
+| Item | Storage | After restart |
+| --- | --- | --- |
+| S3 endpoint, access key, secret key, region | Encrypted state file | Preserved |
+| Access/refresh token hashes, expiry, revocation and rotation state | Encrypted state file | Preserved |
+| Pending browser login and unused authorization codes | Memory | Discarded |
+| MCP transport sessions | Memory | Reinitialized by MCP clients |
+
+Successful login, code exchange, refresh and revoke operations update the state file synchronously using an atomic replacement. The server refuses to issue tokens if the durable write fails. On restart, it rejects files with an invalid version, wrong key, corrupt ciphertext or insecure file permissions instead of silently resetting accounts.
+
+**Keep the state file and key file together when moving to another host, but store backups of the key securely and separately.** Losing the key means encrypted S3 credentials cannot be recovered. Keep both files out of Git and ordinary log/backup artifacts. Deleting the encrypted state file disconnects all accounts. This implementation is single-process, not multi-replica or distributed-state.
+
+## Connecting a new S3 account
+
+1. Configure the MCP client with the server URL \`https://s3-mcp.example.com/mcp\` and the pre-registered OAuth public client.
+2. Enter S3 endpoint (or leave blank for AWS S3), region, access key ID and secret key on the OAuth login page.
+3. Custom endpoints must be in \`allowed_s3_endpoints\`. This prevents requests to arbitrary hostnames from a credential form.
+4. The server checks \`ListBuckets\` or, if provided, a specific test bucket using \`HeadBucket\`.
+5. Exchange the one-time code with PKCE. The browser and MCP client never receive the S3 secret as part of an OAuth token.
+
+Connect additional S3 credentials as independent OAuth connections. The storage provider's S3 policies remain the only bucket/operation authority.
 
 ## Endpoints
 
 | Path | Purpose |
 | --- | --- |
-| `/mcp` | Authenticated Streamable HTTP |
-| `/.well-known/oauth-protected-resource` | OAuth resource discovery |
-| `/.well-known/oauth-protected-resource/mcp` | Resource discovery for MCP path |
-| `/.well-known/oauth-authorization-server` | OAuth authorization-server metadata |
-| `/oauth/authorize` | S3 login + authorization code |
-| `/oauth/token` | Code exchange + rotating refresh tokens |
-| `/oauth/revoke` | Revoke a connection's active token family |
+| \`/mcp\` | Authenticated Streamable HTTP with original S3 tools |
+| \`/.well-known/oauth-protected-resource\` | OAuth protected-resource metadata |
+| \`/.well-known/oauth-protected-resource/mcp\` | MCP path-aware resource metadata |
+| \`/.well-known/oauth-authorization-server\` | Authorization-server metadata |
+| \`/oauth/authorize\` | S3 account login / authorization code |
+| \`/oauth/token\` | Code exchange / rotating refresh tokens |
+| \`/oauth/revoke\` | Token-family revocation |
 
-The OAuth scope is `mcp:access` and the resource is the full public `/mcp` URL. These are not S3 bucket permissions.
+The OAuth scope is \`mcp:access\` and the resource is the full HTTPS \`/mcp\` URL; these are **not S3 permissions**.
 
-## Security / lifecycle
+## Security and lifecycle
 
-- Login tickets expire after 5 minutes; authorization codes after 60 seconds; access tokens after 1 hour; refresh tokens after 30 days (unless the server restarts sooner).
-- Tokens are checked on every MCP HTTP request. Refresh tokens rotate on use; a reused token invalidates the token family.
-- Login tickets are one-use, bound to an HTTP-only Secure SameSite cookie, and redirect URIs are matched exactly.
-- Custom S3 endpoint URLs must be administrator-allowlisted, preventing the login page from making requests to arbitrary URLs.
-- Token strings never include S3 credentials. S3 secrets are held in process memory; cached S3 clients may retain credentials until the process restarts, even after OAuth tokens expire.
-- This server is designed for a **single process**. There is no multi-replica session sharing and no persistence layer.
+- Login tickets: 5 minutes; codes: 60 seconds; access tokens: 1 hour; refresh tokens: 30 days, refreshed as clients use them.
+- State snapshots use XChaCha20-Poly1305 authenticated encryption. Each write uses a fresh random nonce, creates a mode-0600 temporary file, syncs it and atomically renames it to the final path.
+- Only token hashes are stored, never plaintext OAuth tokens. S3 credentials are encrypted within the snapshot.
+- Key and state file must be regular private files without group/other access. This prevents accidental plaintext exposure through ordinary files. Keep the containing directories private.
+- Login tickets are one-use and bound to a Secure/HttpOnly/SameSite cookie; redirect URLs are exact-match allowlisted.
+- Token validation occurs on **every** MCP HTTP request. Each connection has its own S3 client and in-memory MCP session manager.
+- Token expiration is still enforced across restarts. A restart does not extend token lifetimes or resurrect revoked tokens.
 
 ## Verify
 
-```sh
+\`\`\`sh
 cargo check --manifest-path remote/Cargo.toml
 cargo test --manifest-path remote/Cargo.toml
 cargo clippy --manifest-path remote/Cargo.toml --all-targets -- -D warnings
-```
+\`\`\`
+
+Tests include restart recovery, two-account isolation, refresh-token rotation and replay, revocation across restart, corruption/wrong-key rejection and persistence write failures.
