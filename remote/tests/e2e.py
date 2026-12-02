@@ -188,9 +188,17 @@ def refresh(token, client_index=0):
 
 
 def connect_account(account, client_index=0):
-    ticket = begin_login(client_index)
-    status, headers, _ = submit_login(ticket, account)
-    assert_status(status, 303, "S3 login redirect")
+    # The TCP listener can open before the S3 backend has loaded its IAM
+    # credentials (especially SeaweedFS with fresh metadata storage).
+    for attempt in range(90):
+        ticket = begin_login(client_index)
+        status, headers, _ = submit_login(ticket, account)
+        if status == 303:
+            break
+        assert_status(status, 401, "S3 startup credential validation")
+        time.sleep(0.5)
+    else:
+        raise AssertionError("S3 backend did not become ready for authenticated requests")
     redirect = headers.get("location", "")
     assert redirect.startswith(CALLBACKS[client_index] + "?"), f"unexpected OAuth redirect: {redirect}"
     query = parse_qs(urlsplit(redirect).query)
@@ -279,7 +287,9 @@ class Mcp:
                 f"MCP tool {name} unexpectedly succeeded: {output}"
             )
         else:
-            assert not response.get("isError"), f"MCP tool {name} reported an error: {response}"
+            assert not response.get("isError") and not output.lstrip().startswith("❌"), (
+                f"MCP tool {name} reported an error: {response}"
+            )
         return output
 
 

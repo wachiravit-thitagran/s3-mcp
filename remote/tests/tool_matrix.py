@@ -66,12 +66,13 @@ assert len(ALL_TOOLS) == 68 and len(set(ALL_TOOLS)) == 68, "invalid 68-tool matr
 # generic "possible causes" section, are allowed to mark non-PASS outcomes.
 NOT_IMPLEMENTED = re.compile(
     r"\b(NotImplemented|NotSupported|UnsupportedOperation|XNotImplemented|"
-    r"MethodNotImplemented|UnsupportedFeature)\b|not (?:yet )?(?:supported|implemented)",
+    r"MethodNotImplemented|UnsupportedFeature|UnsupportedNotification)\b|not (?:yet )?(?:supported|implemented)",
     re.IGNORECASE,
 )
 PREREQUISITE = re.compile(
     r"\b(InvalidRequest|InvalidArgument|AccessDenied|NoSuchConfiguration|"
-    r"NoSuchReplicationConfiguration)\b", re.IGNORECASE
+    r"NoSuchReplicationConfiguration|XMinioAdminRemoteArnInvalid|"
+    r"XMinioAdminRemoteTargetNotFoundError)\b", re.IGNORECASE
 )
 ERROR_LINE = re.compile(
     r"\*\*Error:\*\*\s*(.*?)(?:\n\s*\*\*Possible causes:|\n\s*\*\*Troubleshooting|\Z)",
@@ -112,7 +113,11 @@ class Reporter:
                 if part.get("type") == "text"
             )
             assert output, f"empty tool response: {name}"
-            failed = bool(result.get("isError")) or output.lstrip().startswith("❌")
+            failed = (
+                bool(result.get("isError"))
+                or output.lstrip().startswith("❌")
+                or bool(re.search(r"\*\*Failed:\*\*\s*[1-9]\d*", output))
+            )
             if not failed:
                 status, detail = "PASS", output[:320]
             else:
@@ -127,7 +132,7 @@ class Reporter:
         except Exception as error:
             status, detail, output = "FAIL", str(error), ""
         self.results[name] = {"status": status, "detail": detail.replace("\n", " ")[:360]}
-        print(f"[{self.backend}/{self.group}] {name}: {status} {detail[:100]!r}", flush=True)
+        print(f"[{self.backend}/{self.group}] {name}: {status} {detail[:320]!r}", flush=True)
         return status, output
 
     def finish(self):
@@ -342,7 +347,7 @@ def exercise(r, bucket, target, root):
         init = r.mcp.tool("initiate_multipart_upload", {
             **bucket_arg, "object_key": "large-copy.bin",
         })
-        match = re.search(r"Upload ID: \x60([^\x60]+)\x60", init)
+        match = re.search(r"\*\*Upload ID:\*\* \x60([^\x60]+)\x60", init)
         assert match, init
         upload_id = match.group(1)
         args = {**bucket_arg, "object_key": "large-copy.bin", "upload_id": upload_id}
@@ -354,7 +359,7 @@ def exercise(r, bucket, target, root):
             "source_bucket": bucket, "source_key": "large-source.bin",
         }, **optional)
         if status == "PASS":
-            etag = re.search(r"Part ETag: \x60([^\x60]+)\x60", copied)
+            etag = re.search(r"\*\*Part ETag:\*\* \x60([^\x60]+)\x60", copied)
             assert etag, copied
             finished = r.mcp.tool("complete_multipart_upload", {
                 **args, "parts": [{"part_number": 1, "etag": etag.group(1)}],
