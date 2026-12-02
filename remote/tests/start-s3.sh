@@ -5,7 +5,7 @@ set -euo pipefail
 # All credentials below are synthetic CI fixtures, never user secrets.
 provider="${1:?usage: start-s3.sh silo|seaweedfs}"
 case "$provider" in
-  minio|seaweedfs) ;;
+  silo|seaweedfs) ;;
   *) echo "Unsupported E2E backend: $provider" >&2; exit 2 ;;
 esac
 
