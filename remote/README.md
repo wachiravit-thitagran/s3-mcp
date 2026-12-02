@@ -109,14 +109,14 @@ Tests include restart recovery, two-account isolation, refresh-token rotation an
 
 ## GitHub Actions E2E
 
-The workflow `.github/workflows/remote-oauth.yml` contains a two-backend E2E matrix: **MinIO** and **SeaweedFS**, each with two isolated disposable S3 endpoints and two independent pre-registered OAuth clients. No production secrets, paid provider credentials, or ChatGPT-specific APIs are required.
+The workflow `.github/workflows/remote-oauth.yml` contains a two-backend E2E matrix: **Silo (MinIO-compatible)** and **SeaweedFS**, each with two isolated disposable S3 endpoints and two independent pre-registered OAuth clients. No production secrets, paid provider credentials, or ChatGPT-specific APIs are required.
 
 The generic MCP test client uses OAuth discovery, PKCE S256, redirect / client binding, authenticated Streamable HTTP JSON-RPC, S3 bucket / object operations, multipart uploads, presigned downloads, durable restart recovery, token refresh rotation and revocation. It also checks that all **68 upstream tool definitions** remain discoverable.
 
 ```sh
-bash remote/tests/start-s3.sh minio
+bash remote/tests/start-s3.sh silo
 cargo build --manifest-path remote/Cargo.toml
-python3 remote/tests/e2e.py --backend minio \
+python3 remote/tests/e2e.py --backend silo \
   --binary remote/target/debug/rustfs-mcp-remote
 ```
 

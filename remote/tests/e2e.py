@@ -33,7 +33,7 @@ CALLBACKS = (
 VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
 CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(VERIFIER.encode()).digest()).rstrip(b"=").decode()
 
-# Ephemeral credentials for two disposable MinIO containers; never production.
+# Synthetic credentials for two disposable S3 containers; never production.
 ACCOUNTS = (
     ("http://127.0.0.1:19000", "mcp-e2e-user-a", "mcp-e2e-password-a-123456"),
     ("http://127.0.0.1:19001", "mcp-e2e-user-b", "mcp-e2e-password-b-123456"),
@@ -567,6 +567,6 @@ def run_e2e(binary, backend):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
-    parser.add_argument("--backend", choices=("minio", "seaweedfs"), required=True)
+    parser.add_argument("--backend", choices=("silo", "seaweedfs"), required=True)
     args = parser.parse_args()
     run_e2e(args.binary.resolve(), args.backend)

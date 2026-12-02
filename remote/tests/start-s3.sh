@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Two independent disposable S3 backends for cross-account isolation tests.
 # All credentials below are synthetic CI fixtures, never user secrets.
-provider="${1:?usage: start-s3.sh minio|seaweedfs}"
+provider="${1:?usage: start-s3.sh silo|seaweedfs}"
 case "$provider" in
   minio|seaweedfs) ;;
   *) echo "Unsupported E2E backend: $provider" >&2; exit 2 ;;
@@ -19,13 +19,13 @@ for index in a b; do
   secret="mcp-e2e-password-${index}-123456"
   name="mcp-e2e-${provider}-${index}"
 
-  if [[ "$provider" == "minio" ]]; then
+  if [[ "$provider" == "silo" ]]; then
     docker run --detach --rm \
       --name "$name" \
       --publish "127.0.0.1:${port}:9000" \
       --env "MINIO_ROOT_USER=${access}" \
       --env "MINIO_ROOT_PASSWORD=${secret}" \
-      minio/minio:RELEASE.2025-07-23T15-54-02Z \
+      pgsty/silo:RELEASE.2026-11-12T00-00-00Z \
       server /data --address ":9000"
   else
     # SeaweedFS native S3 credentials, without MCP-specific integrations.
