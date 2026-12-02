@@ -265,6 +265,17 @@ impl Store {
         Some(redirects)
     }
 
+    // CIMD clients are validated from their HTTPS metadata document during
+    // authorization. Once an authorization code or token exists, that
+    // server-side grant state is the durable proof needed by token, refresh,
+    // and revocation endpoints; do not require the CIMD URL to be pre-registered.
+    pub fn has_client_grant(&self, client_id: &str) -> bool {
+        let mut state = self.state.lock().unwrap();
+        state.prune_expired();
+        state.codes.values().any(|entry| entry.client_id == client_id)
+            || state.tokens.values().any(|entry| entry.client_id == client_id)
+    }
+
     // Write a complete encrypted snapshot to a new 0600 file, then atomically rename it.
     // Fail closed if persistence fails: callers do not receive a token/grant.
     fn persist(&self, state: &State) -> Result<()> {
@@ -564,6 +575,33 @@ mod tests {
         assert!(store.dcr_redirect_uris(&tampered).is_none());
         drop(store);
         assert_eq!(fixture(dir.path())?.dcr_redirect_uris(&id), Some(redirect));
+        Ok(())
+    }
+
+    #[test]
+    fn cimd_client_is_recognized_after_authorization_creates_a_grant() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
+        let client_id = "https://chatgpt.com/oauth/client.json";
+        let mut request = pending();
+        request.client_id = client_id.into();
+        request.redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect".into();
+
+        assert!(!store.has_client_grant(client_id));
+        let ticket = store.create_pending(&request)?;
+        // A pending login alone is not enough: CIMD validation still happens
+        // at the authorization endpoint before credentials are accepted.
+        assert!(!store.has_client_grant(client_id));
+
+        let (code, redirect, _) =
+            store.authorize(&ticket, None, "us-east-1", "A", "secret")?;
+        assert!(store.has_client_grant(client_id));
+
+        let tokens = store
+            .exchange_code(&code, client_id, &redirect, VERIFIER)?
+            .expect("CIMD authorization code should exchange");
+        assert!(store.has_client_grant(client_id));
+        assert!(store.refresh(&tokens.refresh, client_id)?.is_some());
         Ok(())
     }
 
