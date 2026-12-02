@@ -75,7 +75,11 @@ def request(method, path, *, form=None, json_body=None, headers=None, timeout=30
                 if not line:
                     break
                 if line.startswith(b"data:"):
-                    event = json.loads(line[5:].strip())
+                    item = line[5:].strip()
+                    if not item:
+                        # MCP may send an empty SSE priming event first.
+                        continue
+                    event = json.loads(item)
                     if "id" in event:
                         payload = event
                         break
