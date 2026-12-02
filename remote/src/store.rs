@@ -3,7 +3,7 @@
 //! No database, credential file, encryption key or background worker is needed.
 //! Restarting the process invalidates all grants and requires users to reconnect.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use sha2::{Digest, Sha256};
 use std::{
@@ -237,11 +237,11 @@ impl Store {
     pub fn revoke(&self, token: &str, client_id: &str) {
         let mut state = self.state.lock().unwrap();
         state.prune_expired();
-        if let Some(entry) = state.tokens.get(&hash(token)) {
-            if entry.client_id == client_id {
-                let family = entry.family;
-                state.revoke_family(family);
-            }
+        if let Some(entry) = state.tokens.get(&hash(token))
+            && entry.client_id == client_id
+        {
+            let family = entry.family;
+            state.revoke_family(family);
         }
     }
 

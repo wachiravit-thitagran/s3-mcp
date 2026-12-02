@@ -65,7 +65,7 @@ The OAuth scope is `mcp:access` and the resource is the full public `/mcp` URL. 
 - Tokens are checked on every MCP HTTP request. Refresh tokens rotate on use; a reused token invalidates the token family.
 - Login tickets are one-use, bound to an HTTP-only Secure SameSite cookie, and redirect URIs are matched exactly.
 - Custom S3 endpoint URLs must be administrator-allowlisted, preventing the login page from making requests to arbitrary URLs.
-- Token strings never include S3 credentials. S3 secrets are held in memory until all associated grants expire or the process is restarted.
+- Token strings never include S3 credentials. S3 secrets are held in process memory; cached S3 clients may retain credentials until the process restarts, even after OAuth tokens expire.
 - This server is designed for a **single process**. There is no multi-replica session sharing and no persistence layer.
 
 ## Verify
