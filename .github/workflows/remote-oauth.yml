@@ -106,9 +106,13 @@ jobs:
           path: remote/e2e-reports
           merge-multiple: true
       - name: Enforce complete 68 x 2 coverage
+        run: python3 remote/tests/check_reports.py
+      - name: Publish full per-tool results even on failure
+        if: always()
         run: |
-          python3 remote/tests/check_reports.py
-          cat remote/e2e-summary.md >> "$GITHUB_STEP_SUMMARY"
+          if test -f remote/e2e-summary.md; then
+            cat remote/e2e-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -34,7 +34,7 @@ def main():
         if seen != set(ALL_TOOLS):
             bad.append(f"{provider} tool coverage: missing={sorted(set(ALL_TOOLS)-seen)}")
 
-    counts = {provider: {"PASS": 0, "UNSUPPORTED": 0, "PRECONDITION": 0}
+    counts = {provider: {"PASS": 0, "UNSUPPORTED": 0, "PRECONDITION": 0, "FAIL": 0}
               for provider in ("silo", "seaweedfs")}
     for provider, _, _, status in rows:
         if status in counts[provider]:
@@ -42,20 +42,20 @@ def main():
     output = [
         "# 68 S3 tool E2E matrix",
         "",
-        "| Provider | Invoked | PASS | UNSUPPORTED | PRECONDITION |",
-        "| --- | ---: | ---: | ---: | ---: |",
+        "| Provider | Invoked | PASS | UNSUPPORTED | PRECONDITION | FAIL |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for provider, summary in counts.items():
         output.append(
             f"| {provider} | {sum(summary.values())}/68 | "
-            f"{summary['PASS']} | {summary['UNSUPPORTED']} | {summary['PRECONDITION']} |"
+            f"{summary['PASS']} | {summary['UNSUPPORTED']} | {summary['PRECONDITION']} | {summary['FAIL']} |"
         )
     output += [
         "",
         "Every listed tool was directly invoked via authenticated MCP tools/call.",
         "UNSUPPORTED means the S3 backend returned a recognized feature-not-implemented error.",
         "PRECONDITION means a real S3 request lacked a configured external target/role.",
-        "Only PASS represents successful execution, not unsupported or missing functionality.",
+        "Only PASS represents successful execution. FAIL is a real compatibility/error result and fails CI.",
         "",
         "## Per-tool results",
         "",
