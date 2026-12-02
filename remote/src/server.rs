@@ -38,6 +38,23 @@ struct App {
 
 type Shared = Arc<App>;
 
+impl App {
+    fn accepts_client_id(&self, id: &str) -> bool {
+        self.config.supports_client_id(id)
+            || self.store.dcr_redirect_uris(id).is_some_and(|redirects| {
+                redirects.iter().all(|uri| self.config.allows_dcr_redirect(uri))
+            })
+    }
+
+    fn accepts_redirect(&self, id: &str, redirect: &str) -> bool {
+        self.config.is_registered_redirect(id, redirect)
+            || self.store.dcr_redirect_uris(id).is_some_and(|redirects| {
+                redirects.iter().any(|uri| uri == redirect)
+                    && redirects.iter().all(|uri| self.config.allows_dcr_redirect(uri))
+            })
+    }
+}
+
 #[derive(Deserialize)]
 struct AuthorizeQuery {
     response_type: String,
@@ -58,6 +75,19 @@ struct LoginForm {
     access_key: String,
     secret_key: String,
     test_bucket: String,
+}
+
+#[derive(Deserialize)]
+struct DcrRequest {
+    redirect_uris: Vec<String>,
+    #[serde(default)]
+    grant_types: Vec<String>,
+    #[serde(default)]
+    response_types: Vec<String>,
+    #[serde(default)]
+    token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -142,10 +172,13 @@ pub async fn run(config: Config) -> Result<()> {
 
     let routes = Router::new()
         .route("/.well-known/oauth-authorization-server", get(authorization_metadata))
+        // Some MCP clients probe this sub-path before falling back to issuer metadata.
+        .route("/.well-known/oauth-authorization-server/mcp", get(authorization_metadata))
         .route("/.well-known/oauth-protected-resource", get(resource_metadata))
         .route("/.well-known/oauth-protected-resource/mcp", get(resource_metadata))
         .route("/oauth/authorize", get(authorize).post(login))
         .route("/oauth/token", post(token))
+        .route("/oauth/register", post(register_client))
         .route("/oauth/revoke", post(revoke))
         .route("/mcp", get(mcp).post(mcp).delete(mcp))
         .with_state(app);
@@ -167,6 +200,7 @@ async fn authorization_metadata(State(app): State<Shared>) -> Json<Value> {
         "issuer":c.issuer(),
         "authorization_endpoint":c.authorize_url(),
         "token_endpoint":c.token_url(),
+        "registration_endpoint":format!("{}/oauth/register",c.public_url),
         "revocation_endpoint":format!("{}/oauth/revoke",c.public_url),
         "response_types_supported":["code"],
         "grant_types_supported":["authorization_code","refresh_token"],
@@ -176,6 +210,46 @@ async fn authorization_metadata(State(app): State<Shared>) -> Json<Value> {
         "authorization_response_iss_parameter_supported":true,
         "scopes_supported":["mcp:access"]
     }))
+}
+
+async fn register_client(State(app): State<Shared>, Json(input): Json<DcrRequest>) -> Response {
+    let grant_ok = input.grant_types.is_empty()
+        || input.grant_types.iter().all(|grant|
+            grant == "authorization_code" || grant == "refresh_token")
+            && input.grant_types.iter().any(|grant| grant == "authorization_code");
+    let response_ok = input.response_types.is_empty()
+        || input.response_types.iter().all(|response| response == "code");
+    if !grant_ok
+        || !response_ok
+        || input.token_endpoint_auth_method.as_deref().is_some_and(|method| method != "none")
+        || input.scope.as_deref().is_some_and(|scope| scope != "mcp:access")
+    {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_client_metadata");
+    }
+    let redirects = &input.redirect_uris;
+    if redirects.is_empty() || redirects.len() > 4
+        || redirects.iter().any(|uri| uri.len() > 1024 || !app.config.allows_dcr_redirect(uri))
+    {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
+    }
+    let mut unique = std::collections::HashSet::new();
+    if !redirects.iter().all(|uri| unique.insert(uri)) {
+        return oauth_error(StatusCode::BAD_REQUEST, "invalid_redirect_uri");
+    }
+    let client_id = match app.store.register_public_client(redirects) {
+        Ok(id) => id,
+        Err(_) => return oauth_error(StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    };
+    let mut response = (StatusCode::CREATED, Json(json!({
+        "client_id": client_id,
+        "redirect_uris": redirects,
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": "mcp:access"
+    }))).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn resource_metadata(State(app): State<Shared>) -> Json<Value> {
@@ -257,7 +331,7 @@ async fn authorize(State(app): State<Shared>, Query(query): Query<AuthorizeQuery
     {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
     }
-    if !c.is_registered_redirect(&query.client_id, &query.redirect_uri)
+    if !app.accepts_redirect(&query.client_id, &query.redirect_uri)
         && !cimd_redirect_allowed(c, &query.client_id, &query.redirect_uri).await
     {
         warn!("OAuth client ID and redirect URI not accepted");
@@ -347,7 +421,7 @@ async fn login(State(app): State<Shared>, headers: HeaderMap, Form(input): Form<
 
 async fn token(State(app): State<Shared>, Form(form): Form<HashMap<String,String>>) -> Response {
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
-    if !app.config.supports_client_id(client) {
+    if !app.accepts_client_id(client) {
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let result: Result<Option<TokenPair>> = match form.get("grant_type").map(String::as_str) {
@@ -382,7 +456,7 @@ async fn token(State(app): State<Shared>, Form(form): Form<HashMap<String,String
 
 async fn revoke(State(app): State<Shared>, Form(form): Form<HashMap<String,String>>) -> Response {
     let client = form.get("client_id").map(String::as_str).unwrap_or("");
-    if !app.config.supports_client_id(client) {
+    if !app.accepts_client_id(client) {
         return oauth_error(StatusCode::UNAUTHORIZED,"invalid_client");
     }
     let token = form.get("token").map(String::as_str).unwrap_or("");
@@ -469,6 +543,21 @@ mod tests {
         assert_eq!(response.status(),StatusCode::UNAUTHORIZED);
         assert!(response.headers().get(header::WWW_AUTHENTICATE).unwrap().to_str().unwrap()
             .contains("https://mcp.example.com/.well-known/oauth-protected-resource"));
+    }
+
+    #[test]
+    fn dcr_request_rejects_unsupported_client_auth_method() {
+        let config = Config {
+            listen: "127.0.0.1:8080".parse().unwrap(),
+            public_url: "https://mcp.example.com".into(),
+            state_path: "/tmp/state".into(),
+            encryption_key_path: "/tmp/key".into(),
+            oauth_clients: vec![],
+            cimd_allowed_hosts: vec!["chatgpt.com".into()],
+            allowed_s3_endpoints: vec![],
+        };
+        assert!(config.allows_dcr_redirect("https://chatgpt.com/connector_platform_oauth_redirect"));
+        assert!(!config.allows_dcr_redirect("https://evil.example/callback"));
     }
 
     #[test]

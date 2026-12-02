@@ -10,6 +10,7 @@ use chacha20poly1305::{
     KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -165,6 +166,9 @@ pub struct Store {
     state: Mutex<State>,
     state_path: PathBuf,
     cipher: XChaCha20Poly1305,
+    // Derive a separate MAC key from the existing master key. DCR client IDs
+    // embed authenticated redirect metadata, so no extra database is needed.
+    dcr_signing_key: [u8; 32],
 }
 
 impl Store {
@@ -175,6 +179,8 @@ impl Store {
         ensure!(key.len() == 32, "encryption key must be exactly 32 random bytes");
         let cipher = XChaCha20Poly1305::new_from_slice(&key)
             .map_err(|_| anyhow::anyhow!("invalid encryption key"))?;
+        let dcr_signing_key: [u8; 32] =
+            Sha256::digest([b"s3-mcp-dcr-signing-key-v1:".as_slice(), key.as_slice()].concat()).into();
 
         let state = match fs::symlink_metadata(state_path) {
             Ok(_) => {
@@ -205,7 +211,58 @@ impl Store {
             Err(error) => return Err(error.into()),
         };
 
-        Ok(Self { state: Mutex::new(state), state_path: state_path.to_owned(), cipher })
+        Ok(Self {
+            state: Mutex::new(state),
+            state_path: state_path.to_owned(),
+            cipher,
+            dcr_signing_key,
+        })
+    }
+
+    // A signed DCR client ID binds the OAuth client to its registered redirect
+    // URI(s) across restarts. Uses the same persistent key, domain-separated
+    // from snapshot encryption; no registration table or new state format.
+    pub fn register_public_client(&self, redirect_uris: &[String]) -> Result<String> {
+        ensure!(!redirect_uris.is_empty() && redirect_uris.len() <= 4,
+            "DCR requires 1-4 redirect URIs");
+        let body = serde_json::to_vec(redirect_uris)?;
+        ensure!(body.len() <= 4096, "DCR metadata too large");
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.dcr_signing_key)
+            .map_err(|_| anyhow::anyhow!("cannot initialize DCR MAC"))?;
+        mac.update(b"s3-mcp-dcr-client-id-v1:");
+        mac.update(&body);
+        Ok(format!("dcr1.{}.{}",
+            URL_SAFE_NO_PAD.encode(&body),
+            URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())))
+    }
+
+    pub fn dcr_redirect_uris(&self, client_id: &str) -> Option<Vec<String>> {
+        if client_id.len() > 6000 {
+            return None;
+        }
+        let mut fields = client_id.split('.');
+        if fields.next()? != "dcr1" {
+            return None;
+        }
+        let encoded = fields.next()?;
+        let signature = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let body = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+        if body.len() > 4096 {
+            return None;
+        }
+        let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.dcr_signing_key).ok()?;
+        mac.update(b"s3-mcp-dcr-client-id-v1:");
+        mac.update(&body);
+        mac.verify_slice(&signature).ok()?;
+        let redirects: Vec<String> = serde_json::from_slice(&body).ok()?;
+        if redirects.is_empty() || redirects.len() > 4 {
+            return None;
+        }
+        Some(redirects)
     }
 
     // Write a complete encrypted snapshot to a new 0600 file, then atomically rename it.
@@ -489,6 +546,25 @@ mod tests {
         assert!(verify_pkce(VERIFIER, CHALLENGE));
         assert!(!verify_pkce("short", CHALLENGE));
         assert!(!verify_pkce(&"a".repeat(129), CHALLENGE));
+    }
+
+    #[test]
+    fn dcr_client_id_is_signed_exact_and_survives_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = fixture(dir.path())?;
+        let redirect = vec!["https://chatgpt.com/connector_platform_oauth_redirect".to_owned()];
+        let id = store.register_public_client(&redirect)?;
+        assert_eq!(store.dcr_redirect_uris(&id), Some(redirect.clone()));
+        assert_eq!(store.register_public_client(&redirect)?, id);
+        assert!(store.dcr_redirect_uris("dcr1.bogus.invalid").is_none());
+        assert!(store.register_public_client(&[]).is_err());
+        assert!(store.register_public_client(&vec!["x".to_owned(); 5]).is_err());
+        let mut tampered = id.clone();
+        tampered.push('a');
+        assert!(store.dcr_redirect_uris(&tampered).is_none());
+        drop(store);
+        assert_eq!(fixture(dir.path())?.dcr_redirect_uris(&id), Some(redirect));
+        Ok(())
     }
 
     #[test]

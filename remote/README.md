@@ -8,7 +8,7 @@ This optional OAuth + Streamable HTTP executable wraps the **unchanged** [rustfs
 - **Stateful across restarts.** S3 credentials and active OAuth access/refresh token state are stored together in **one encrypted state file**. The encryption key is a separate 32-byte file. No database server, SQL tables, new environment variables or background worker.
 - OAuth login tickets and authorization codes are intentionally short-lived and **only in memory**. A restart during an unfinished login requires repeating that login; already connected accounts stay connected.
 - OAuth access/refresh tokens are random opaque values, with hashes kept server-side. Refresh tokens rotate on use. Both token validation and token revocation persist across restarts.
-- OAuth-capable MCP clients can connect by **CIMD** (Client ID Metadata Documents) if their metadata host is administrator-allowlisted, or by a pre-registered client ID and exact redirect URI. The server uses Authorization Code + PKCE S256. No dynamic registration database or DCR endpoint is required.
+- OAuth-capable MCP clients can use **CIMD** (Client ID Metadata Documents), **DCR** (RFC 7591) or a pre-registered client ID. Dynamic registration is limited to administrator-approved callback hosts, uses a signed, restart-stable client ID and **does not require a client registration database**. All flows use Authorization Code + PKCE S256.
 
 ## Configuration
 
@@ -157,6 +157,20 @@ The upstream core, 68 tool implementations, and production MCP config are
 unchanged by the test matrix. Tests for the 68 tools do not certify every
 provider supports every optional S3 extension, nor do they verify compatibility
 with every hosted MCP client vendor.
+
+## Dynamic Client Registration (DCR) fallback
+
+Some MCP clients' configuration interfaces cannot detect CIMD even when the authorization server correctly advertises `client_id_metadata_document_supported: true`. This server also advertises `registration_endpoint` at `/oauth/register` and supports RFC 7591 public-client registration as an interoperability fallback.
+
+```sh
+curl -X POST https://s3-mcp.example.com/oauth/register \
+  -H 'Content-Type: application/json' \
+  -d '{"redirect_uris":["https://chatgpt.com/connector_platform_oauth_redirect"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}'
+```
+
+The server returns **201 Created** with the generated `client_id` and the registered redirect URIs. It only accepts HTTPS redirects hosted on the exact hosts listed in `cimd_allowed_hosts` or redirect URIs already approved in `[[oauth_clients]]`. This is deliberate: no unrestricted public client registration. To enable another MCP provider, list its trusted hostname or exact callback in the existing configuration.
+
+DCR client IDs cryptographically bind the redirect URIs and are signed using a key derived from the existing 32-byte state encryption key. They remain valid after restart without database records or new secrets; replacing the encryption key invalidates registrations as well as the encrypted OAuth state. DCR only supports public clients (`token_endpoint_auth_method: "none"`) and PKCE S256. It does not expose S3 credentials or add a second S3 authorization policy.
 
 ## CIMD interoperability
 

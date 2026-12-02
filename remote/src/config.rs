@@ -118,6 +118,24 @@ impl Config {
             })
     }
 
+    pub fn allows_dcr_redirect(&self, redirect_uri: &str) -> bool {
+        let Ok(url) = Url::parse(redirect_uri) else {
+            return false;
+        };
+        url.scheme() == "https"
+            && url.port().is_none()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && url.host_str().is_some()
+            && (
+                self.oauth_clients.iter().any(|client|
+                    client.redirect_uris.iter().any(|uri| uri == redirect_uri))
+                || url.domain().is_some_and(|host|
+                    self.cimd_allowed_hosts.iter().any(|allowed| host == allowed))
+            )
+    }
+
     pub fn supports_client_id(&self, client_id: &str) -> bool {
         self.is_registered_client(client_id) || self.allows_cimd_client(client_id)
     }
@@ -239,6 +257,19 @@ mod tests {
         let mut invalid = config.clone();
         invalid.cimd_allowed_hosts = vec!["127.0.0.1".into()];
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn dcr_redirects_are_restricted_to_approved_providers() {
+        let config = sample();
+        assert!(config.allows_dcr_redirect("https://chatgpt.com/connector_platform_oauth_redirect"));
+        assert!(config.allows_dcr_redirect("https://client-a.example.com/callback"));
+        assert!(!config.allows_dcr_redirect("https://evil.example/callback"));
+        assert!(!config.allows_dcr_redirect("https://chatgpt.com.evil.example/callback"));
+        assert!(!config.allows_dcr_redirect("https://chatgpt.com:8443/callback"));
+        assert!(!config.allows_dcr_redirect("http://chatgpt.com/callback"));
+        assert!(!config.allows_dcr_redirect("https://foo@chatgpt.com/callback"));
+        assert!(!config.allows_dcr_redirect("https://chatgpt.com/callback#fragment"));
     }
 
     #[test]

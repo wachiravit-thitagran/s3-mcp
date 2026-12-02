@@ -294,6 +294,62 @@ class Mcp:
         return output
 
 
+def verify_dcr_with_s3(account):
+    registration = {
+        "redirect_uris": [CALLBACKS[0]],
+        "token_endpoint_auth_method": "none",
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": "mcp:access",
+    }
+    status, headers, metadata = request("POST", "/oauth/register", json_body=registration)
+    assert_status(status, 201, "DCR public-client registration")
+    assert headers["cache-control"] == "no-store"
+    assert metadata["redirect_uris"] == [CALLBACKS[0]]
+    assert metadata["token_endpoint_auth_method"] == "none"
+    assert "client_secret" not in metadata
+    dynamic_id = metadata["client_id"]
+    assert dynamic_id.startswith("dcr1.")
+
+    status, _, duplicated = request("POST", "/oauth/register", json_body=registration)
+    assert_status(status, 201, "DCR repeat registration")
+    assert duplicated["client_id"] == dynamic_id
+
+    for bad_request in (
+        {**registration, "redirect_uris": ["https://evil.example/callback"]},
+        {**registration, "redirect_uris": ["http://127.0.0.1/callback"]},
+        {**registration, "token_endpoint_auth_method": "client_secret_post"},
+        {**registration, "grant_types": ["client_credentials"]},
+    ):
+        status, _, _ = request("POST", "/oauth/register", json_body=bad_request)
+        assert_status(status, 400, "reject unsafe DCR registration")
+
+    status, _, _ = open_login(client_id=dynamic_id + "tampered", redirect_uri=CALLBACKS[0])
+    assert_status(status, 400, "reject tampered signed DCR client ID")
+    status, _, _ = open_login(client_id=dynamic_id, redirect_uri=CALLBACKS[1])
+    assert_status(status, 400, "reject DCR redirect URI substitution")
+
+    status, headers, page = open_login(client_id=dynamic_id, redirect_uri=CALLBACKS[0])
+    assert_status(status, 200, "DCR authorization with valid PKCE")
+    ticket = re.search(r'name="ticket" value="([^"]+)"', page)
+    assert ticket, page
+    status, result_headers, _ = submit_login(ticket.group(1), account)
+    assert_status(status, 303, "DCR S3 credential authorization")
+    redirect = urlsplit(result_headers["location"])
+    assert result_headers["location"].startswith(CALLBACKS[0] + "?"), result_headers
+    code = parse_qs(redirect.query)["code"][0]
+    status, _, tokens = request("POST", "/oauth/token", form={
+        "grant_type": "authorization_code",
+        "client_id": dynamic_id,
+        "code": code,
+        "redirect_uri": CALLBACKS[0],
+        "code_verifier": VERIFIER,
+    })
+    assert_status(status, 200, "DCR OAuth code exchange")
+    assert tokens["access_token"] and tokens["refresh_token"]
+    return dynamic_id, tokens
+
+
 def verify_discovery_and_unauthenticated():
     status, headers, err = request("POST", "/mcp", json_body={
         "jsonrpc": "2.0",
@@ -315,6 +371,11 @@ def verify_discovery_and_unauthenticated():
     assert auth["issuer"] == PUBLIC_URL
     assert "S256" in auth["code_challenge_methods_supported"]
     assert "authorization_code" in auth["grant_types_supported"]
+    assert auth["registration_endpoint"] == PUBLIC_URL + "/oauth/register"
+    assert "none" in auth["token_endpoint_auth_methods_supported"]
+    status, _, alias = request("GET", "/.well-known/oauth-authorization-server/mcp")
+    assert_status(status, 200, "MCP path OAuth AS metadata")
+    assert alias == auth
 
     status, _, error = open_login(redirect_uri="https://evil.example/callback")
     assert_status(status, 400, "reject unregistered OAuth redirect")
@@ -544,6 +605,8 @@ def run_e2e(binary, backend, group="core"):
                 return
             print("[E2E] discovery, unauthenticated requests and negative OAuth tests", flush=True)
             verify_discovery_and_unauthenticated()
+            print("[E2E] dynamic registration, S3 authorization and OAuth token exchange", flush=True)
+            dcr_id, dcr_tokens = verify_dcr_with_s3(ACCOUNTS[0])
             print("[E2E] connect two distinct S3 accounts using OAuth + PKCE", flush=True)
             a = connect_account(ACCOUNTS[0], 0)
             b = connect_account(ACCOUNTS[1], 1)
@@ -561,6 +624,10 @@ def run_e2e(binary, backend, group="core"):
             start()
             restored_a = Mcp(a["access_token"]).initialize()
             restored_b = Mcp(b["access_token"]).initialize()
+            restored_dcr = Mcp(dcr_tokens["access_token"]).initialize()
+            assert bucket_a in restored_dcr.tool("list_buckets")
+            status, _, _ = open_login(client_id=dcr_id, redirect_uri=CALLBACKS[0])
+            assert_status(status, 200, "DCR registration survives restart")
             assert payload in restored_a.tool(
                 "get_object", {"bucket_name": bucket_a, "object_key": "e2e.txt"}
             )
