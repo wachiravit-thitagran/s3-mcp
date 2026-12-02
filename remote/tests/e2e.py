@@ -377,6 +377,25 @@ def verify_s3_operations(a, b, work_dir):
     assert "e2e.txt" in client_a.tool("list_objects", {
         "bucket_name": bucket_a, "prefix": "e2e", "max_keys": 5
     })
+    download_path = work_dir / "downloaded.txt"
+    downloaded = client_a.tool("get_object", {
+        "bucket_name": bucket_a, "object_key": "e2e.txt",
+        "mode": "download", "local_path": str(download_path),
+    })
+    assert "Downloaded" in downloaded or "downloaded" in downloaded, downloaded
+    assert download_path.read_text() == payload
+
+    upload_path = work_dir / "upload-file.txt"
+    upload_path.write_text("file-upload-via-MCP")
+    uploaded_file = client_a.tool("upload_file", {
+        "local_file_path": str(upload_path),
+        "bucket_name": bucket_a, "object_key": "upload-file.txt",
+        "content_type": "text/plain",
+    })
+    assert "File uploaded successfully" in uploaded_file, uploaded_file
+    assert "file-upload-via-MCP" in client_a.tool("get_object", {
+        "bucket_name": bucket_a, "object_key": "upload-file.txt"
+    })
     copied = client_a.tool("copy_object", {
         "source_bucket": bucket_a, "source_key": "e2e.txt",
         "destination_bucket": bucket_a, "destination_key": "copied.txt",
@@ -519,6 +538,30 @@ def run_e2e(binary, backend):
             assert bucket_b not in restored_a.tool("list_buckets")
             # The old transport session is intentionally not durable.
             assert old_a.session != restored_a.session
+
+            print("[E2E] S3 deletion and bucket cleanup after restart", flush=True)
+            removed = restored_a.tool("delete_object", {
+                "bucket_name": bucket_a, "object_key": "copied.txt",
+            })
+            assert "Object deleted successfully" in removed, removed
+            batch = restored_a.tool("delete_objects", {
+                "bucket_name": bucket_a,
+                "object_keys": ["multipart.bin", "upload-file.txt"],
+            })
+            assert "Batch delete completed" in batch and "**Failed:** 0" in batch, batch
+            removed = restored_a.tool("delete_object", {
+                "bucket_name": bucket_a, "object_key": "e2e.txt",
+            })
+            assert "Object deleted successfully" in removed, removed
+            assert "No objects found" in restored_a.tool("list_objects", {
+                "bucket_name": bucket_a,
+            })
+            assert "Successfully deleted bucket" in restored_a.tool("delete_bucket", {
+                "bucket_name": bucket_a,
+            })
+            assert "Successfully deleted bucket" in restored_b.tool("delete_bucket", {
+                "bucket_name": bucket_b,
+            })
 
             print("[E2E] refresh and revoke tokens after restart", flush=True)
             status, _, rotated = refresh(a["refresh_token"], 0)
