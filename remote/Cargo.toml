@@ -1,0 +1,30 @@
+[package]
+name = "rustfs-mcp-remote"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "OAuth-enabled remote transport for the upstream RustFS S3 MCP server"
+
+[dependencies]
+rustfs-mcp = { path = ".." }
+rmcp = { version = "3.12.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+axum = { version = "0.8", features = ["form", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+url = "2.5"
+rusqlite = { version = "0.38", features = ["bundled"] }
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+base64 = "0.22"
+sha2 = "0.10"
+subtle = "2.6"
+tower = { version = "0.5", features = ["util"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

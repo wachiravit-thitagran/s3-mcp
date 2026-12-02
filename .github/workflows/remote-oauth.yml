@@ -1,0 +1,33 @@
+name: Remote OAuth
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "remote/**"
+      - ".github/workflows/remote-oauth.yml"
+      - "src/**"
+      - "Cargo.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  remote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: remote
+      - name: Validate remote OAuth crate
+        run: |
+          cargo fmt --manifest-path remote/Cargo.toml
+          cargo check --manifest-path remote/Cargo.toml
+          cargo test --manifest-path remote/Cargo.toml
+          cargo clippy --manifest-path remote/Cargo.toml --all-targets -- -D warnings
