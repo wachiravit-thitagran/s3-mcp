@@ -2,6 +2,20 @@
 
 # RustFS MCP Server
 
+> **Fork deployment:** This repository is maintained as a source-built fork. It does **not** publish Docker images. The Docker Hub image and Cargo registry examples further below are inherited upstream RustFS instructions and do not contain this fork's Remote OAuth changes.
+>
+> Build the Remote OAuth MCP server from this repository:
+>
+> ```bash
+> git clone https://github.com/wachiravit-thitagran/s3-mcp.git
+> cd s3-mcp
+> cargo build --manifest-path remote/Cargo.toml --release
+> ./remote/target/release/rustfs-mcp-remote /path/to/remote.toml
+> ```
+>
+> See [Remote OAuth configuration and stateful storage](remote/README.md) for setting up the encryption key, S3 endpoints, OAuth clients, and HTTPS reverse proxy. The original STDIO executable can also be built directly with `cargo build --release --no-default-features -p rustfs-mcp`.
+
+
 <p align="center">
   <strong>Full-surface S3 administration and object storage for AI assistants — 68 MCP tools in a single Rust binary</strong>
 </p>
