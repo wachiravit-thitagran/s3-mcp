@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 8
+      max-parallel: 16
       matrix:
         backend: [silo, seaweedfs]
         group:
