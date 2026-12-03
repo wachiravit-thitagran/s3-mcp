@@ -8,6 +8,14 @@ on:
       - ".github/workflows/remote-oauth.yml"
       - "src/**"
       - "Cargo.toml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "remote/**"
+      - "src/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/remote-oauth.yml"
   workflow_dispatch:
 
 permissions:
