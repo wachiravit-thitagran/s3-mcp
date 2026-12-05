@@ -37,6 +37,15 @@ async fn main() -> Result<()> {
 
     config.log_configuration();
 
+    #[cfg(feature = "oauth")]
+    if config.oauth_enabled() {
+        if let Err(e) = rustfs_mcp::oauth::serve(config).await {
+            error!("Server error: {:#}", e);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
     if let Err(e) = run_server(config).await {
         error!("Server error: {}", e);
         std::process::exit(1);

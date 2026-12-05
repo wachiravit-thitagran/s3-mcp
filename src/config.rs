@@ -120,6 +120,45 @@ pub struct Config {
         help = "Comma-separated bucket names the tools may touch (e.g. prod-data,dr-assets); every tool call naming another bucket is refused"
     )]
     pub allowed_buckets: Vec<String>,
+
+    /// HTTP + OAuth mode: address to listen on (put a TLS reverse proxy in front of it)
+    #[cfg(feature = "oauth")]
+    #[arg(
+        long = "listen",
+        env = "RUSTFS_MCP_LISTEN",
+        default_value = "127.0.0.1:8080",
+        help = "OAuth mode: address to listen on (put a TLS reverse proxy in front of it)"
+    )]
+    pub listen: std::net::SocketAddr,
+
+    /// HTTP + OAuth mode: public origin clients reach the server at
+    #[cfg(feature = "oauth")]
+    #[arg(
+        long = "public-url",
+        env = "RUSTFS_MCP_PUBLIC_URL",
+        help = "OAuth mode: public origin clients reach this server at, e.g. https://mcp.example.com (MCP is served at /mcp)"
+    )]
+    pub public_url: Option<String>,
+
+    /// HTTP + OAuth mode: key users type into the OAuth consent page
+    #[cfg(feature = "oauth")]
+    #[arg(
+        long = "oauth-access-key",
+        env = "RUSTFS_MCP_OAUTH_ACCESS_KEY",
+        hide_env_values = true,
+        help = "OAuth mode: key users type into the OAuth consent page (at least 16 characters)"
+    )]
+    pub oauth_access_key: Option<String>,
+
+    /// HTTP + OAuth mode: SQLite file for OAuth clients and token hashes
+    #[cfg(feature = "oauth")]
+    #[arg(
+        long = "oauth-db",
+        env = "RUSTFS_MCP_OAUTH_DB",
+        default_value = "rustfs-mcp-oauth.sqlite3",
+        help = "OAuth mode: SQLite file holding OAuth clients and token hashes (no S3 credentials are stored)"
+    )]
+    pub oauth_db: std::path::PathBuf,
 }
 
 impl Config {
@@ -142,7 +181,31 @@ impl Config {
             );
         }
 
+        #[cfg(feature = "oauth")]
+        if self.oauth_enabled() {
+            let (Some(public_url), Some(access_key)) = (&self.public_url, &self.oauth_access_key)
+            else {
+                anyhow::bail!(
+                    "OAuth mode needs both --public-url (RUSTFS_MCP_PUBLIC_URL) and --oauth-access-key (RUSTFS_MCP_OAUTH_ACCESS_KEY)"
+                );
+            };
+            let url = url::Url::parse(public_url)
+                .map_err(|e| anyhow::anyhow!("Invalid --public-url {public_url}: {e}"))?;
+            if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+                anyhow::bail!("--public-url must be a bare origin such as https://mcp.example.com");
+            }
+            if access_key.len() < 16 {
+                anyhow::bail!("--oauth-access-key must be at least 16 characters");
+            }
+        }
+
         Ok(())
+    }
+
+    /// Whether HTTP + OAuth mode was asked for (`--public-url` or `--oauth-access-key` set).
+    #[cfg(feature = "oauth")]
+    pub fn oauth_enabled(&self) -> bool {
+        self.public_url.is_some() || self.oauth_access_key.is_some()
     }
 
     /// Return validated AWS access key id.
@@ -223,6 +286,16 @@ impl Config {
         info!("  Read-Only Mode: {}", self.read_only);
         info!("  Allowed Buckets: {}", allowed_buckets_display);
         info!("  Log Level: {}", self.log_level);
+        #[cfg(feature = "oauth")]
+        if self.oauth_enabled() {
+            info!("  OAuth Mode: listen {}", self.listen);
+            info!(
+                "  OAuth Public URL: {}",
+                self.public_url.as_deref().unwrap_or("Not set")
+            );
+            info!("  OAuth Access Key: [HIDDEN]");
+            info!("  OAuth Database: {}", self.oauth_db.display());
+        }
     }
 }
 
@@ -238,6 +311,14 @@ impl Default for Config {
             session_token: None,
             read_only: false,
             allowed_buckets: Vec::new(),
+            #[cfg(feature = "oauth")]
+            listen: std::net::SocketAddr::from(([127, 0, 0, 1], 8080)),
+            #[cfg(feature = "oauth")]
+            public_url: None,
+            #[cfg(feature = "oauth")]
+            oauth_access_key: None,
+            #[cfg(feature = "oauth")]
+            oauth_db: "rustfs-mcp-oauth.sqlite3".into(),
         }
     }
 }

@@ -31,6 +31,8 @@ compile_error!(
 
 /// Command-line and environment configuration parsing/validation.
 pub mod config;
+#[cfg(feature = "oauth")]
+pub mod oauth;
 /// S3 client wrapper and operation/result data types.
 pub mod s3_client;
 /// MCP server and tool handlers.

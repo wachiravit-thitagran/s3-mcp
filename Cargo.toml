@@ -45,6 +45,21 @@ pkg-fmt = "zip"
 [features]
 default = []
 io-uring = ["tokio/io-uring"]
+# Streamable HTTP + OAuth mode (`src/oauth.rs`). Off by default so the stdio build stays lean.
+oauth = [
+    "dep:axum",
+    "dep:async-trait",
+    "dep:url",
+    "dep:oauth-provider",
+    "dep:oauth-provider-axum",
+    "dep:oauth-provider-mcp",
+    "dep:oauth-provider-sqlite",
+    "dep:sqlx",
+    "rmcp/transport-streamable-http-server",
+    "tokio/net",
+    "tokio/signal",
+    "tokio/time",
+]
 
 [[bin]]
 name = "rustfs-mcp"
@@ -88,6 +103,23 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 # File handling and MIME type detection
 mime_guess = { version = "2.0.5" }
+
+# `oauth` feature: HTTP transport and OAuth authorization server
+axum = { version = "0.8", optional = true }
+async-trait = { version = "0.1", optional = true }
+url = { version = "2.5", optional = true }
+oauth-provider = { version = "=0.1.3", optional = true }
+oauth-provider-axum = { version = "=0.1.3", optional = true }
+oauth-provider-mcp = { version = "=0.1.3", optional = true }
+oauth-provider-sqlite = { version = "=0.1.3", optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"], optional = true }
+
+[dev-dependencies]
+# Used by the `oauth` module tests.
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
+sha2 = "0.10"
+base64 = "0.22"
 
 [lib]
 doctest = false

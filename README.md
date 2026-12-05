@@ -318,6 +318,23 @@ Command-line arguments take precedence over environment variables. Run `rustfs-m
 
 ---
 
+### OAuth (remote access over HTTP)
+
+To connect clients by URL instead of a local process, build with `--features oauth` and give
+`rustfs-mcp` a public URL and an access key: it then serves Streamable HTTP at `/mcp` behind OAuth
+instead of stdio. Users type the operator's `RUSTFS_MCP_OAUTH_ACCESS_KEY` on the OAuth consent page;
+clients only ever hold OAuth tokens.
+
+```bash
+cargo install --path . --features oauth
+export RUSTFS_MCP_PUBLIC_URL=https://mcp.example.com   # what clients reach (TLS proxy in front)
+export RUSTFS_MCP_OAUTH_ACCESS_KEY="$(openssl rand -base64 24)"   # at least 16 characters
+rustfs-mcp   # plus the usual AWS_* settings; listens on RUSTFS_MCP_LISTEN (default 127.0.0.1:8080)
+```
+
+Add `<public-url>/mcp` as the connector URL in the client. OAuth clients and token hashes are kept in
+`RUSTFS_MCP_OAUTH_DB` (default `rustfs-mcp-oauth.sqlite3`); delete it to disconnect every client.
+
 ## 🛠️ Supported S3 Tools (79 Tools)
 
 Every tool includes MCP tool annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`) so MCP clients can automatically decide when to prompt for confirmation. See **[`docs/tools.md`](./docs/tools.md)** for complete parameters, warnings, and RustFS / AWS S3 / MinIO behavior notes for all 79 tools.
@@ -352,6 +369,7 @@ rustfs-mcp/
 │   ├── main.rs                    # Entry point, CLI parsing, and stdio MCP server startup
 │   ├── lib.rs                     # Library exports and public API
 │   ├── config.rs                  # Configuration management, STS token, and guardrail CLI/env options
+│   ├── oauth.rs                   # Streamable HTTP + OAuth mode (`oauth` feature)
 │   ├── server/                    # MCP protocol layer
 │   │   ├── mod.rs                 # Tool registration (rmcp tool_router) and 79 tool handlers
 │   │   ├── guard.rs               # Runtime --read-only and --allowed-buckets enforcement

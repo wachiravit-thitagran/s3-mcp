@@ -73,6 +73,9 @@ jobs:
           RUSTFLAGS: --cfg tokio_unstable
         run: cargo clippy --all-targets --locked --features io-uring -- -D warnings
 
+      - name: Run clippy (oauth)
+        run: cargo clippy --all-targets --locked --features oauth -- -D warnings
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -94,6 +97,9 @@ jobs:
         env:
           RUSTFLAGS: --cfg tokio_unstable
         run: cargo test --locked --all-targets --features io-uring
+
+      - name: Run tests (oauth)
+        run: cargo test --locked --all-targets --features oauth
 
   build:
     name: Build
