@@ -17,14 +17,20 @@ FROM rust:1.100.0-bookworm AS builder
 WORKDIR /build
 
 ARG ENABLE_IO_URING=1
+ARG ENABLE_OAUTH=1
 
 # Copy project and build a reproducible release binary.
 COPY . .
-RUN if [ "$ENABLE_IO_URING" = "1" ]; then \
-      RUSTFLAGS="--cfg tokio_unstable" cargo build --release --locked --features io-uring -p rustfs-mcp; \
-    else \
-      cargo build --release --locked --no-default-features -p rustfs-mcp; \
-    fi
+RUN set -eu; \
+    FEATURES=""; \
+    if [ "$ENABLE_IO_URING" = "1" ]; then \
+      export RUSTFLAGS="--cfg tokio_unstable"; \
+      FEATURES="io-uring"; \
+    fi; \
+    if [ "$ENABLE_OAUTH" = "1" ]; then \
+      FEATURES="${FEATURES:+$FEATURES,}oauth"; \
+    fi; \
+    cargo build --release --locked --no-default-features --features "$FEATURES" -p rustfs-mcp
 
 FROM debian:bookworm-slim AS runtime
 
